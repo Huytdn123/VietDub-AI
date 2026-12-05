@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=75.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vietdub-ai-backend"
+version = "1.0.0"
+description = "VietDub AI - AI Video Subtitle Generator & Vietnamese Translator Backend"
+readme = "../README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0,<1.0.0",
+    "uvicorn[standard]>=0.32.0,<1.0.0",
+    "pydantic>=2.10.0,<3.0.0",
+    "pydantic-settings>=2.6.0,<3.0.0",
+    "sqlalchemy>=2.0.36,<3.0.0",
+    "httpx>=0.28.0,<1.0.0",
+    "python-multipart>=0.0.20,<1.0.0",
+    "keyring>=25.5.0,<26.0.0",
+    "google-genai>=1.10.0",
+    "yt-dlp>=2025.1.15",
+    "opencv-python-headless>=4.10.0",
+    "rapidocr>=3.0.0",
+    "onnxruntime>=1.20.0",
+    "numpy>=1.26.0",
+    "Pillow>=10.4.0",
+    "sse-starlette>=2.1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
