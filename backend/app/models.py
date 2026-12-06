@@ -108,7 +108,7 @@ class Job(Base):
     detected_language: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     selected_audio_stream: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     selected_subtitle_stream: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    chunk_duration_seconds: Mapped[int] = mapped_column(Integer, default=600, nullable=False)
+    chunk_duration_seconds: Mapped[int] = mapped_column(Integer, default=900, nullable=False)
     overlap_seconds: Mapped[int] = mapped_column(Integer, default=10, nullable=False)
     progress_percent: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     current_step_message: Mapped[str] = mapped_column(String(512), default="Đang chờ xử lý", nullable=False)

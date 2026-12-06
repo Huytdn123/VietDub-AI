@@ -37,6 +37,6 @@ def get_translation_provider(
 def get_gemini_review_provider(db: Session, api_key: Optional[str] = None) -> QualityReviewProvider:
     cfg = get_provider_config(db)
     return GeminiQualityReviewProvider(
-        model=str(cfg.get("gemini_review_model") or "gemini-4-argon"),
+        model=str(cfg.get("gemini_review_model") or "gemini-4-hydrogen"),
         api_key=api_key,
     )

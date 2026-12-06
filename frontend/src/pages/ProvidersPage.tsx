@@ -58,11 +58,18 @@ export function ProvidersPage() {
   const curatedModels: Array<{ id: string; label: string; roles: string[]; notes: string }> =
     status?.gemini?.curated_models || []
 
-  const combinedModelIds = Array.from(
+  const txModelIds = Array.from(
     new Set([
-      ...curatedModels.map((m) => m.id),
+      ...curatedModels.filter((m) => m.roles.includes('transcription')).map((m) => m.id),
       ...liveGeminiModels.map((m) => m.id),
       txModel,
+    ].filter(Boolean))
+  )
+
+  const trModelIds = Array.from(
+    new Set([
+      ...curatedModels.filter((m) => m.roles.includes('translation')).map((m) => m.id),
+      ...liveGeminiModels.map((m) => m.id),
       trModel,
     ].filter(Boolean))
   )
@@ -166,15 +173,15 @@ export function ProvidersPage() {
                 <div>
                   <Label>Model Nhận diện giọng nói (Transcription)</Label>
                   <Select value={txModel} onChange={(e) => setTxModel(e.target.value)}>
-                    {combinedModelIds.map((id) => (
+                    {txModelIds.map((id) => (
                       <option key={`tx-${id}`} value={id}>{id}</option>
                     ))}
                   </Select>
                 </div>
                 <div>
-                  <Label>Model Dịch thuật trực tiếp (Translation — ưu tiên model cao như gemini-4-argon / hydrogen)</Label>
+                  <Label>Model Dịch thuật trực tiếp (Translation — ưu tiên gemini-4-hydrogen)</Label>
                   <Select value={trModel} onChange={(e) => setTrModel(e.target.value)}>
-                    {combinedModelIds.map((id) => (
+                    {trModelIds.map((id) => (
                       <option key={`tr-${id}`} value={id}>{id}</option>
                     ))}
                   </Select>

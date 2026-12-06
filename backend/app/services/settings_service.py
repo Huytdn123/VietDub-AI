@@ -11,12 +11,12 @@ from app.models import ProviderSetting
 DEFAULT_PROVIDER_CONFIG: Dict[str, Any] = {
     "gemini_transcription_model": "gemini-3.5-transcribe",
     "gemini_translation_model": "gemini-4-hydrogen",
-    "gemini_review_model": "gemini-4-argon",
+    "gemini_review_model": "gemini-4-hydrogen",
     "default_provider_mode": "gemini_only",
 }
 
 DEFAULT_APP_CONFIG: Dict[str, Any] = {
-    "chunk_duration_seconds": 600,
+    "chunk_duration_seconds": 900,
     "overlap_seconds": 10,
     "max_concurrent_jobs": 1,
     "max_chunk_workers": 2,

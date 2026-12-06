@@ -106,7 +106,7 @@ export function NewProjectPage() {
     }
   }, [appSettings])
   const [enableOcrFallback, setEnableOcrFallback] = useState(false)
-  const [ocrEngine, setOcrEngine] = useState<'auto' | 'rapidocr' | 'gemini_vision'>('auto')
+  const [ocrEngine, setOcrEngine] = useState<'auto' | 'rapidocr'>('auto')
   const [contextSummary, setContextSummary] = useState('')
   const [customVocabText, setCustomVocabText] = useState('')
   const [glossaryDrafts, setGlossaryDrafts] = useState<Array<{ source_term: string; target_term: string; category: string }>>([])
@@ -1099,7 +1099,6 @@ export function NewProjectPage() {
                 <Select value={ocrEngine} onChange={(e) => setOcrEngine(e.target.value as any)}>
                   <option value="auto">Tự động (RapidOCR CPU cục bộ)</option>
                   <option value="rapidocr">RapidOCR cục bộ (Nhanh, miễn phí)</option>
-                  <option value="gemini_vision">Gemini Vision OCR (Chính xác cao với chữ nghệ thuật)</option>
                 </Select>
               </div>
             </div>

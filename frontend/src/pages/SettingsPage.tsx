@@ -53,7 +53,7 @@ export function SettingsPage() {
 
   useEffect(() => {
     if (!cfg) return
-    setChunkSeconds(cfg.chunk_duration_seconds ?? 600)
+    setChunkSeconds(cfg.chunk_duration_seconds ?? 900)
     setOverlapSeconds(cfg.overlap_seconds ?? 10)
     setMaxJobs(cfg.max_concurrent_jobs ?? 1)
     setMaxChunkWorkers(cfg.max_chunk_workers ?? 2)
@@ -310,7 +310,7 @@ export function SettingsPage() {
             </CardHeader>
             <CardContent className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <div>
-                <Label>Độ dài mỗi chunk audio (giây, mặc định 600s = 10 phút)</Label>
+                <Label>Độ dài mỗi chunk audio (giây, mặc định 900s = 15 phút)</Label>
                 <Input type="number" min={60} max={3600} value={chunkSeconds} onChange={(e) => setChunkSeconds(Number(e.target.value))} />
               </div>
               <div>

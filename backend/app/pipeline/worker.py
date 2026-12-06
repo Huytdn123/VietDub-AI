@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -60,7 +61,6 @@ from app.providers.base import (
     TranslationProvider,
     TranslationSegmentRequest,
 )
-from app.providers.gemini_provider import gemini_ocr_image_bytes
 from app.providers.registry import (
     get_gemini_review_provider,
     get_transcription_provider,
@@ -164,6 +164,12 @@ class JobManager:
     def _check_cancelled(self, job_id: str) -> None:
         ev = self._get_cancel_event(job_id)
         if ev.is_set():
+            raise JobCancelledException("Job đã bị hủy bởi người dùng.")
+
+    def _pace_between_requests(self, job_id: str, min_s: float = 3.0, max_s: float = 5.0) -> None:
+        # Pause briefly between consecutive API chunks/batches to avoid Free Tier RPM/TPM spikes.
+        ev = self._get_cancel_event(job_id)
+        if ev.wait(timeout=random.uniform(min_s, max_s)):
             raise JobCancelledException("Job đã bị hủy bởi người dùng.")
 
     def start_or_resume_job(
@@ -1356,9 +1362,6 @@ class JobManager:
             progress=16.0,
             message="Đang chuẩn bị quét OCR phụ đề ghép cứng theo từng phân đoạn...",
         )
-        prefer_gemini = ocr_engine == "gemini_vision"
-        vision_model = str(prov_cfg.get("gemini_translation_model") or "gemini-4-hydrogen")
-        vision_fn = (lambda b: gemini_ocr_image_bytes(b, model=vision_model)) if prefer_gemini else None
         sample_fps = float(app_cfg.get("ocr_fps") or 2.0)
         roi_bottom_ratio = float(app_cfg.get("ocr_roi_bottom_ratio") or 0.28)
         ocr_mode = str(app_cfg.get("ocr_mode") or "balanced")
@@ -1576,8 +1579,6 @@ class JobManager:
                         video_path,
                         sample_fps=sample_fps,
                         roi_bottom_ratio=roi_bottom_ratio,
-                        gemini_vision_fn=vision_fn,
-                        prefer_gemini_vision=prefer_gemini,
                         progress_cb=_prog,
                         cancel_check=lambda: self._get_cancel_event(job_id).is_set(),
                         start_seconds=item["start_seconds"],
@@ -1597,8 +1598,6 @@ class JobManager:
                         video_path,
                         sample_fps=sample_fps,
                         roi_bottom_ratio=roi_bottom_ratio,
-                        gemini_vision_fn=vision_fn,
-                        prefer_gemini_vision=prefer_gemini,
                         progress_cb=_prog,
                         cancel_check=lambda: self._get_cancel_event(job_id).is_set(),
                         start_seconds=item["start_seconds"],
@@ -2073,8 +2072,17 @@ class JobManager:
         )
 
         # 4. Transcribe chunks concurrently (bounded)
+        tx_pace_lock = threading.Lock()
+        tx_started = 0
+
         def _transcribe_one(chunk_info: dict) -> tuple[str, Optional[str]]:
+            nonlocal tx_started
             self._check_cancelled(job_id)
+            with tx_pace_lock:
+                should_pace = tx_started > 0 and self.transcription_factory is None
+                tx_started += 1
+            if should_pace:
+                self._pace_between_requests(job_id)
             c_t0 = time.monotonic()
             with session_scope() as db:
                 ch = db.get(JobChunk, chunk_info["id"])
@@ -2324,6 +2332,7 @@ class JobManager:
         used_model_label = model_override or "default"
         updated_count = 0
         batch_size = 20
+        did_translate_batch = False
         for start_i in range(0, total, batch_size):
             self._check_cancelled(job_id)
             end_i = min(total, start_i + batch_size)
@@ -2370,7 +2379,10 @@ class JobManager:
                 )
                 for item in pending_items
             ]
+            if did_translate_batch and self.translation_factory is None:
+                self._pace_between_requests(job_id)
             res = translator.translate_segments(req_items, ctx)
+            did_translate_batch = True
             if res.model_used:
                 used_model_label = res.model_used
             out_map = {t.segment_id: t for t in res.translations}
@@ -2989,10 +3001,6 @@ class OcrPreviewManager:
         overlap_sec = int(app_cfg.get("overlap_seconds") or 10)
         ocr_overlap = min(6, max(2, overlap_sec)) if duration_seconds > 45.0 else 0
 
-        prefer_gemini = ocr_engine == "gemini_vision"
-        vision_model = str(prov_cfg.get("gemini_translation_model") or "gemini-4-hydrogen")
-        vision_fn = (lambda b: gemini_ocr_image_bytes(b, model=vision_model)) if prefer_gemini else None
-
         planned = plan_audio_chunks(
             max(1.0, duration_seconds),
             silences=[],
@@ -3057,8 +3065,6 @@ class OcrPreviewManager:
                         video_path,
                         sample_fps=sample_fps,
                         roi_bottom_ratio=roi_ratio,
-                        gemini_vision_fn=vision_fn,
-                        prefer_gemini_vision=prefer_gemini,
                         start_seconds=p.start_seconds,
                         end_seconds=p.end_seconds,
                         return_relative_timestamps=True,
@@ -3081,8 +3087,6 @@ class OcrPreviewManager:
                         video_path,
                         sample_fps=sample_fps,
                         roi_bottom_ratio=roi_ratio,
-                        gemini_vision_fn=vision_fn,
-                        prefer_gemini_vision=prefer_gemini,
                         start_seconds=p.start_seconds,
                         end_seconds=p.end_seconds,
                         return_relative_timestamps=True,

@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     max_upload_mb: int = 4096
     max_concurrent_jobs: int = 1
     max_chunk_workers: int = 2
-    default_chunk_seconds: int = 600
+    default_chunk_seconds: int = 900
     default_overlap_seconds: int = 10
     temp_retention_hours: int = 24
 

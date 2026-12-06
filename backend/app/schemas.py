@@ -140,7 +140,7 @@ class MediaFileOut(BaseModel):
 
 
 class OcrExtractRequest(BaseModel):
-    ocr_engine: Literal["auto", "rapidocr", "gemini_vision"] = "auto"
+    ocr_engine: Literal["auto", "rapidocr"] = "auto"
     ocr_mode: Optional[OcrMode] = None
     sample_fps: Optional[float] = Field(default=None, ge=0.2, le=5.0)
     sample_interval_seconds: Optional[float] = Field(default=None, ge=0.2, le=5.0)
@@ -195,7 +195,7 @@ class StartJobRequest(BaseModel):
     chunk_duration_seconds: Optional[int] = Field(default=None, ge=30, le=3600)
     overlap_seconds: Optional[int] = Field(default=None, ge=0, le=60)
     enable_ocr_fallback: bool = False
-    ocr_engine: Literal["auto", "rapidocr", "gemini_vision"] = "auto"
+    ocr_engine: Literal["auto", "rapidocr"] = "auto"
     confirm_full_asr_fallback: bool = False
     custom_vocabulary: List[str] = Field(default_factory=list)
     translate_enabled: bool = True

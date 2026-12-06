@@ -919,8 +919,6 @@ def extract_burned_in_subtitles_ocr_with_report(
     video_path: Path,
     sample_fps: Optional[float] = None,
     roi_bottom_ratio: float = 0.28,
-    gemini_vision_fn: Optional[Callable[[bytes], str]] = None,
-    prefer_gemini_vision: bool = False,
     start_seconds: float = 0.0,
     end_seconds: Optional[float] = None,
     return_relative_timestamps: bool = False,
@@ -949,9 +947,7 @@ def extract_burned_in_subtitles_ocr_with_report(
     if not cap.isOpened():
         raise OcrProcessingError("OpenCV không thể mở file video để quét OCR.")
 
-    rapid_engine = None
-    if not prefer_gemini_vision or gemini_vision_fn is None:
-        rapid_engine = _get_rapidocr_engine()
+    rapid_engine = _get_rapidocr_engine()
 
     mode_key = ocr_mode if ocr_mode in OCR_MODE_PRESETS else "balanced"
     preset = OCR_MODE_PRESETS[mode_key]
@@ -1038,18 +1034,6 @@ def extract_burned_in_subtitles_ocr_with_report(
 
         def _run_ocr_on_frame(frame_bgr: np.ndarray) -> Tuple[str, Optional[Tuple[int, int, int, int]], Optional[Tuple[float, float, float, float]], List[str], List[float], Dict[str, int], int, Optional[str]]:
             fh, fw = frame_bgr.shape[:2]
-            if prefer_gemini_vision and gemini_vision_fn is not None:
-                f_roi, _ = _crop_roi(frame_bgr)
-                try:
-                    ok_enc, buf = cv2.imencode(".jpg", f_roi, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
-                    if not ok_enc:
-                        return "", None, None, [], [], {}, 0, "Không thể mã hóa JPEG vùng ROI."
-                    txt = _normalize_ocr_text(gemini_vision_fn(buf.tobytes()))
-                    if txt:
-                        return txt, None, None, [txt], [0.92], {}, 1, None
-                    return "", None, None, [], [], {}, 0, None
-                except Exception as exc:
-                    return "", None, None, [], [], {}, 0, str(exc)
             if rapid_engine is not None:
                 if len(eff_roi_boxes) == 1:
                     f_roi, _ = _crop_roi(frame_bgr)
@@ -1710,8 +1694,6 @@ def extract_burned_in_subtitles_ocr(
     video_path: Path,
     sample_fps: Optional[float] = None,
     roi_bottom_ratio: float = 0.28,
-    gemini_vision_fn: Optional[Callable[[bytes], str]] = None,
-    prefer_gemini_vision: bool = False,
     start_seconds: float = 0.0,
     end_seconds: Optional[float] = None,
     return_relative_timestamps: bool = False,
@@ -1727,8 +1709,6 @@ def extract_burned_in_subtitles_ocr(
         video_path=video_path,
         sample_fps=sample_fps,
         roi_bottom_ratio=roi_bottom_ratio,
-        gemini_vision_fn=gemini_vision_fn,
-        prefer_gemini_vision=prefer_gemini_vision,
         start_seconds=start_seconds,
         end_seconds=end_seconds,
         return_relative_timestamps=return_relative_timestamps,

@@ -35,31 +35,43 @@ CURATED_GEMINI_MODELS = [
         "id": "gemini-3.5-transcribe",
         "label": "Gemini 3.5 Transcribe (Chuyên dụng Speech-to-Text, Word Timestamps & Speaker Diarization)",
         "roles": ["transcription"],
-        "notes": "Hỗ trợ Interactions API (chế độ verbatim), tối đa 30 phút/chunk khi bật diarization + word timestamps.",
+        "notes": "Chuyên nhận diện giọng nói (Interactions API chế độ verbatim), hỗ trợ audio tối đa 30 phút/chunk.",
     },
     {
         "id": "gemini-4-hydrogen",
-        "label": "Gemini 4 Hydrogen (Cân bằng tốc độ & chất lượng cao, đa phương thức)",
+        "label": "Gemini 4 Hydrogen (Khuyên dùng — Dịch mượt nhất, cân bằng tốc độ & chất lượng)",
         "roles": ["transcription", "translation"],
-        "notes": "Cửa sổ ngữ cảnh 1M token, hỗ trợ audio/video/text và dịch trực tiếp chuẩn xác.",
-    },
-    {
-        "id": "gemini-4-argon",
-        "label": "Gemini 4 Argon (Model cao — Suy luận sâu, dịch trực tiếp chuẩn xác)",
-        "roles": ["translation"],
-        "notes": "Phù hợp dịch trực tiếp ngữ cảnh phức tạp, thuật ngữ và độ tự nhiên cao không cần kiểm duyệt lại.",
+        "notes": "Khuyên dùng để dịch chính: văn phong tự nhiên, giữ ngắt dòng & độ dài chuẩn, tốc độ nhanh (~38s/bài).",
     },
     {
         "id": "gemini-3.8-flash",
-        "label": "Gemini 3.8 Flash (Nhanh, ổn định cho tác vụ dài)",
+        "label": "Gemini 3.8 Flash (Dịch ổn định, dự phòng chất lượng cao)",
         "roles": ["transcription", "translation"],
-        "notes": "Hỗ trợ multimodal (audio, video, ảnh, text) và structured JSON.",
+        "notes": "Hỗ trợ multimodal và structured JSON, dịch mượt nhưng thời gian phản hồi chậm hơn Hydrogen.",
+    },
+    {
+        "id": "gemma-4-31b-it",
+        "label": "Gemma 4 31B IT (Model mở 31B — Dịch sạch, giữ định dạng tốt)",
+        "roles": ["translation"],
+        "notes": "Chỉ dùng cho dịch văn bản (dự phòng khi Gemini quá tải): giữ ngắt dòng & độ dài chuẩn, câu chữ hơi sát nghĩa gốc.",
+    },
+    {
+        "id": "gemini-3.6-flash",
+        "label": "Gemini 3.6 Flash (Nhanh, cân bằng chi phí)",
+        "roles": ["transcription", "translation"],
+        "notes": "Hỗ trợ multimodal, tốc độ nhanh (~33s/bài) nhưng độ nhất quán điệp khúc/chính tả kém hơn Hydrogen.",
+    },
+    {
+        "id": "gemini-3.1-flash-lite",
+        "label": "Gemini 3.1 Flash-Lite (Siêu nhanh, ổn định hơn 3.5 Flash-Lite)",
+        "roles": ["transcription", "translation"],
+        "notes": "Tốc độ nhanh nhất (~7.6s/bài), ổn định cho phụ đề dài khi cần chạy gấp.",
     },
     {
         "id": "gemini-3.5-flash-lite",
         "label": "Gemini 3.5 Flash-Lite (Siêu nhanh, tiết kiệm chi phí)",
         "roles": ["transcription", "translation"],
-        "notes": "Tối ưu chi phí và tốc độ cho các dự án phụ đề dài.",
+        "notes": "Tốc độ rất nhanh (~11s/bài), tiết kiệm chi phí cho phụ đề dài nhưng dễ lỗi chính tả/vượt 42 ký tự.",
     },
 ]
 
@@ -376,24 +388,6 @@ def test_gemini_connection(api_key: Optional[str] = None, model: str = "gemini-4
         )
 
 
-def gemini_ocr_image_bytes(image_bytes: bytes, api_key: Optional[str] = None, model: str = "gemini-4-hydrogen") -> str:
-    from google.genai import types
-
-    client = _build_client(api_key=api_key)
-
-    def _call():
-        resp = client.models.generate_content(
-            model=model,
-            contents=[
-                types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
-                "Đọc chính xác dòng chữ phụ đề trong ảnh này. Chỉ trả về đúng văn bản phụ đề, không giải thích. Nếu không có chữ, trả về chuỗi rỗng.",
-            ],
-        )
-        return (resp.text or "").strip()
-
-    return _with_backoff(_call, max_attempts=3, base_delay=1.5)
-
-
 class GeminiTranscriptionProvider(TranscriptionProvider):
     name = "gemini"
 
@@ -670,8 +664,8 @@ class GeminiTranslationProvider(TranslationProvider):
 class GeminiQualityReviewProvider(QualityReviewProvider):
     name = "gemini"
 
-    def __init__(self, model: str = "gemini-4-argon", api_key: Optional[str] = None) -> None:
-        self.model = (model or "gemini-4-argon").strip()
+    def __init__(self, model: str = "gemini-4-hydrogen", api_key: Optional[str] = None) -> None:
+        self.model = (model or "gemini-4-hydrogen").strip()
         self.api_key = api_key
 
     def review_translations(
