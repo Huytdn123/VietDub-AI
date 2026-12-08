@@ -9,6 +9,7 @@ import { SubtitleEditorPage } from './pages/SubtitleEditorPage'
 import { ProvidersPage } from './pages/ProvidersPage'
 import { SettingsPage } from './pages/SettingsPage'
 import { LogsPage } from './pages/LogsPage'
+import { DubbingPage } from './pages/DubbingPage'
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -30,6 +31,8 @@ export function App() {
             <Route path="/projects" element={<ProjectsPage />} />
             <Route path="/editor" element={<SubtitleEditorPage />} />
             <Route path="/editor/:projectId" element={<SubtitleEditorPage />} />
+            <Route path="/dubbing" element={<DubbingPage />} />
+            <Route path="/dubbing/:projectId" element={<DubbingPage />} />
             <Route path="/providers" element={<ProvidersPage />} />
             <Route path="/settings" element={<SettingsPage />} />
             <Route path="/logs" element={<LogsPage />} />

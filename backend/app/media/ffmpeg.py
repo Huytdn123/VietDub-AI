@@ -537,6 +537,8 @@ def burn_in_subtitles(
     progress_cb: Optional[Callable[[float], None]] = None,
     cancel_event: Optional[threading.Event] = None,
     container_format: Optional[str] = None,
+    custom_audio_path: Optional[Path] = None,
+    audio_mode: str = "original",
 ) -> Path:
     """Burn-in subtitles into target container (MP4/MKV/MOV/AVI/WebM) with smart codec & audio handling."""
     ffmpeg = _require_ffmpeg()
@@ -545,8 +547,10 @@ def burn_in_subtitles(
 
     # Probe source audio codec so we copy untouched whenever compatible with target container
     src_audio_codec = ""
+    src_has_audio = False
     try:
         src_probe = probe_media(video_path, verify_subtitle_content=False)
+        src_has_audio = src_probe.has_audio
         if src_probe.audio_tracks:
             src_audio_codec = (src_probe.audio_tracks[0].codec or "").lower()
     except Exception:
@@ -568,26 +572,29 @@ def burn_in_subtitles(
 
     vf_filter = ",".join(vf_parts)
 
+    use_custom_audio = bool(custom_audio_path and custom_audio_path.is_file() and audio_mode != "original")
+    keep_orig_secondary = use_custom_audio and audio_mode == "dubbed_plus_original" and src_has_audio
+
     # Smart container-specific video/audio codec selection
     if target_fmt == "webm":
         v_args = ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", str(max(18, min(40, crf + 8))), "-deadline", "realtime", "-cpu-used", "4"]
-        a_codec = "copy" if src_audio_codec in {"opus", "vorbis"} else "libopus"
+        a_codec = "libopus" if use_custom_audio else ("copy" if src_audio_codec in {"opus", "vorbis"} else "libopus")
         fallback_a = "libvorbis"
         extra_flags: List[str] = []
     elif target_fmt == "avi":
         v_args = ["-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-pix_fmt", "yuv420p"]
-        a_codec = "copy" if src_audio_codec in {"mp3", "ac3", "pcm_s16le", "pcm_s24le"} else "libmp3lame"
+        a_codec = "libmp3lame" if use_custom_audio else ("copy" if src_audio_codec in {"mp3", "ac3", "pcm_s16le", "pcm_s24le"} else "libmp3lame")
         fallback_a = "aac"
         extra_flags = []
     elif target_fmt == "mkv":
         v_args = ["-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-pix_fmt", "yuv420p"]
-        a_codec = "copy" if src_audio_codec else "copy"
+        a_codec = "aac" if use_custom_audio else ("copy" if src_audio_codec else "copy")
         fallback_a = "aac"
         extra_flags = []
     else:
         # mp4 / mov
         v_args = ["-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-pix_fmt", "yuv420p"]
-        a_codec = "copy" if src_audio_codec in {"aac", "mp3", "ac3", "eac3", "alac", ""} else "aac"
+        a_codec = "aac" if use_custom_audio else ("copy" if src_audio_codec in {"aac", "mp3", "ac3", "eac3", "alac", ""} else "aac")
         fallback_a = "aac"
         extra_flags = ["-movflags", "+faststart"]
 
@@ -596,16 +603,53 @@ def burn_in_subtitles(
         "-y",
         "-i",
         str(video_path.resolve()),
+    ]
+    if use_custom_audio and custom_audio_path is not None:
+        cmd.extend(["-i", str(custom_audio_path.resolve())])
+        cmd.extend(["-map", "0:v:0", "-map", "1:a:0"])
+        if keep_orig_secondary:
+            cmd.extend(["-map", "0:a:0"])
+    else:
+        cmd.extend(["-map", "0:v:0", "-map", "0:a?"])
+
+    cmd.extend([
         "-vf",
         vf_filter,
         *v_args,
-        "-c:a",
-        a_codec,
+    ])
+    if use_custom_audio:
+        cmd.extend([
+            "-c:a:0",
+            a_codec,
+            "-b:a:0",
+            "192k",
+            "-metadata:s:a:0",
+            "language=vie",
+            "-metadata:s:a:0",
+            "title=Lồng tiếng Tiếng Việt (VietDub AI)",
+            "-disposition:a:0",
+            "default",
+        ])
+        if keep_orig_secondary:
+            orig_c = "copy" if (target_fmt in {"mp4", "mov", "mkv"} and src_audio_codec in {"aac", "mp3", "ac3", "eac3"}) else a_codec
+            cmd.extend([
+                "-c:a:1",
+                orig_c,
+                "-metadata:s:a:1",
+                "title=Original Audio",
+                "-disposition:a:1",
+                "0",
+            ])
+        cmd.append("-shortest")
+    else:
+        cmd.extend(["-c:a", a_codec])
+
+    cmd.extend([
         *extra_flags,
         "-progress",
         "pipe:1",
         str(output_path.resolve()),
-    ]
+    ])
 
     err = _run_ffmpeg_with_progress(
         cmd,
@@ -649,12 +693,12 @@ def mux_soft_subtitles(
     progress_cb: Optional[Callable[[float], None]] = None,
     cancel_event: Optional[threading.Event] = None,
     secondary_subtitle: Optional[Dict[str, Any]] = None,
+    custom_audio_path: Optional[Path] = None,
+    audio_mode: str = "original",
 ) -> Path:
     """
     Package toggleable soft subtitle track(s) into MP4/MOV (mov_text), MKV (srt/ass), or WebM (webvtt)
-    using stream-copy for compatible video/audio streams.
-    When secondary_subtitle is provided, embeds it as a non-default (hidden by default) second track
-    so original subtitles are preserved inside the container without appearing on screen by default.
+    using stream-copy for compatible video/audio streams, optionally combining with Local TTS dubbed audio.
     """
     ffmpeg = _require_ffmpeg()
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -670,6 +714,19 @@ def mux_soft_subtitles(
         sub_codec = "ass" if subtitle_path.suffix.lower() in {".ass", ".ssa"} else "srt"
 
     has_sec = bool(secondary_subtitle and secondary_subtitle.get("path") and Path(secondary_subtitle["path"]).is_file())
+    use_custom_audio = bool(custom_audio_path and custom_audio_path.is_file() and audio_mode != "original")
+
+    src_has_audio = False
+    src_audio_codec = ""
+    if use_custom_audio:
+        try:
+            sp = probe_media(video_path, verify_subtitle_content=False)
+            src_has_audio = sp.has_audio
+            if sp.audio_tracks:
+                src_audio_codec = (sp.audio_tracks[0].codec or "").lower()
+        except Exception:
+            pass
+
     cmd = [
         ffmpeg,
         "-y",
@@ -678,25 +735,62 @@ def mux_soft_subtitles(
         "-i",
         str(subtitle_path.resolve()),
     ]
+    next_in_idx = 2
     if has_sec:
         cmd.extend(["-i", str(Path(secondary_subtitle["path"]).resolve())])
+        sec_idx = next_in_idx
+        next_in_idx += 1
+    else:
+        sec_idx = None
+
+    if use_custom_audio and custom_audio_path is not None:
+        cmd.extend(["-i", str(custom_audio_path.resolve())])
+        dub_idx = next_in_idx
+    else:
+        dub_idx = None
+
+    cmd.extend(["-map", "0:v:0"])
+    if use_custom_audio and dub_idx is not None:
+        cmd.extend(["-map", f"{dub_idx}:a:0"])
+        if audio_mode == "dubbed_plus_original" and src_has_audio:
+            cmd.extend(["-map", "0:a:0"])
+    else:
+        cmd.extend(["-map", "0:a?"])
+
+    cmd.extend(["-map", "1:0"])
+    if sec_idx is not None:
+        cmd.extend(["-map", f"{sec_idx}:0"])
+
+    cmd.extend(["-c:v", "copy"])
+    if use_custom_audio:
+        a_enc = "libopus" if fmt == "webm" else "aac"
+        cmd.extend([
+            "-c:a:0",
+            a_enc,
+            "-b:a:0",
+            "192k",
+            "-metadata:s:a:0",
+            "language=vie",
+            "-metadata:s:a:0",
+            "title=Lồng tiếng Tiếng Việt (VietDub AI)",
+            "-disposition:a:0",
+            "default",
+        ])
+        if audio_mode == "dubbed_plus_original" and src_has_audio:
+            a1_c = "copy" if (fmt != "webm" and src_audio_codec in {"aac", "mp3", "ac3", "eac3"}) else a_enc
+            cmd.extend([
+                "-c:a:1",
+                a1_c,
+                "-metadata:s:a:1",
+                "title=Original Audio",
+                "-disposition:a:1",
+                "0",
+            ])
+        cmd.append("-shortest")
+    else:
+        cmd.extend(["-c:a", "copy"])
 
     cmd.extend([
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a?",
-        "-map",
-        "1:0",
-    ])
-    if has_sec:
-        cmd.extend(["-map", "2:0"])
-
-    cmd.extend([
-        "-c:v",
-        "copy",
-        "-c:a",
-        "copy",
         "-c:s",
         sub_codec,
         "-metadata:s:s:0",

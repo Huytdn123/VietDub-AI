@@ -71,6 +71,19 @@ DEFAULT_APP_CONFIG: Dict[str, Any] = {
         "mask_max_height_pct": 38,
         "mask_min_font_size": 22,
     },
+    "local_tts": {
+        "default_engine": "vieneu",
+        "precision": "int8",
+        "resource_profile": "balanced",
+        "cpu_threads": 4,
+        "concurrency": 1,
+        "ram_pause_threshold_mb": 2048,
+        "pause_during_heavy_export": True,
+        "max_auto_speed": 1.25,
+        "models_cache_dir": "",
+        "disabled_voice_ids": [],
+        "voice_descriptions": {},
+    },
 }
 
 
@@ -229,6 +242,26 @@ def validate_app_config(cfg: Dict[str, Any]) -> None:
                 raise ValueError(f"Phím tắt '{combo.strip()}' bị trùng lặp giữa '{prev_action}' và '{action}'.")
             seen[norm] = action
 
+    local_tts = cfg.get("local_tts")
+    if local_tts is not None:
+        if not isinstance(local_tts, dict):
+            raise ValueError("Cấu hình Local TTS phải là dạng từ điển.")
+        eng = str(local_tts.get("default_engine") or "vieneu")
+        if eng != "vieneu":
+            raise ValueError("Engine Local TTS mặc định phải là 'vieneu'.")
+        prec = str(local_tts.get("precision") or "int8")
+        if prec not in {"int8", "fp32"}:
+            raise ValueError("Độ chính xác Local TTS phải là 'int8' hoặc 'fp32'.")
+        prof = str(local_tts.get("resource_profile") or "balanced")
+        if prof not in {"eco", "balanced", "performance"}:
+            raise ValueError("Resource profile phải là eco, balanced hoặc performance.")
+        threads = int(local_tts.get("cpu_threads") or 4)
+        if threads < 1 or threads > 16:
+            raise ValueError("Số CPU threads Local TTS phải từ 1 đến 16.")
+        max_spd = float(local_tts.get("max_auto_speed") or 1.25)
+        if max_spd < 1.0 or max_spd > 1.5:
+            raise ValueError("Giới hạn tăng tốc tự động phải từ 1.0x đến 1.5x.")
+
 
 def get_app_config(db: Session) -> Dict[str, Any]:
     defaults = _build_default_app_config()
@@ -239,7 +272,7 @@ def update_app_config(db: Session, updates: Dict[str, Any]) -> Dict[str, Any]:
     current = get_app_config(db)
     for k, v in updates.items():
         if k in DEFAULT_APP_CONFIG and v is not None:
-            if k in ("ass_style", "keyboard_shortcuts") and isinstance(v, dict):
+            if k in ("ass_style", "keyboard_shortcuts", "local_tts") and isinstance(v, dict):
                 current[k] = {
                     **current.get(k, {}),
                     **{sk: sv for sk, sv in v.items() if sv is not None},

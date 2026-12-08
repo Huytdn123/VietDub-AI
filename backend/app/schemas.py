@@ -119,8 +119,8 @@ class MediaFileOut(BaseModel):
     ocr_status_message: str = ""
     ocr_segment_count: int = 0
     ocr_mode: str = "balanced"
-    ocr_roi_box: Optional[Dict[str, float]] = None
-    ocr_roi_boxes: List[Dict[str, float]] = Field(default_factory=list)
+    ocr_roi_box: Optional[Dict[str, Any]] = None
+    ocr_roi_boxes: List[Dict[str, Any]] = Field(default_factory=list)
     ocr_frames_checked: int = 0
     ocr_frames_with_text: int = 0
     ocr_frames_empty: int = 0
@@ -512,6 +512,7 @@ class ExportVideoRequest(BaseModel):
     format: Literal["auto", "mp4", "mkv", "mov", "avi", "webm"] = "auto"
     export_mode: Literal["burn_in", "soft"] = "burn_in"
     content_mode: ExportContentMode = "vietnamese"
+    audio_mode: Literal["original", "dubbed_only", "dubbed_plus_original"] = "original"
     bilingual_order: Literal["translated_first", "original_first"] = "translated_first"
     track_id: Optional[str] = None
     output_filename: Optional[str] = Field(default=None, max_length=180)
@@ -580,6 +581,18 @@ class ProviderSettingsUpdate(BaseModel):
     default_provider_mode: Optional[ProviderMode] = None
 
 
+class LocalTtsSettingsUpdate(BaseModel):
+    default_engine: Optional[Literal["vieneu"]] = None
+    precision: Optional[Literal["int8", "fp32"]] = None
+    resource_profile: Optional[Literal["eco", "balanced", "performance"]] = None
+    cpu_threads: Optional[int] = Field(default=None, ge=1, le=16)
+    concurrency: Optional[int] = Field(default=None, ge=1, le=2)
+    ram_pause_threshold_mb: Optional[int] = Field(default=None, ge=512, le=8192)
+    pause_during_heavy_export: Optional[bool] = None
+    max_auto_speed: Optional[float] = Field(default=None, ge=1.0, le=1.5)
+    models_cache_dir: Optional[str] = Field(default=None, max_length=512)
+
+
 class GeneralSettingsUpdate(BaseModel):
     chunk_duration_seconds: Optional[int] = Field(default=None, ge=60, le=3600)
     overlap_seconds: Optional[int] = Field(default=None, ge=0, le=60)
@@ -601,6 +614,7 @@ class GeneralSettingsUpdate(BaseModel):
     keyboard_shortcuts_enabled: Optional[bool] = None
     keyboard_shortcuts: Optional[Dict[str, str]] = None
     ass_style: Optional[AssStyleConfig] = None
+    local_tts: Optional[LocalTtsSettingsUpdate] = None
 
 
 class GeminiTestRequest(BaseModel):

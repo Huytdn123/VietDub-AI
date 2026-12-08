@@ -20,13 +20,22 @@ def _norm(text: str) -> str:
     return " ".join(text.lower().strip().split())
 
 
+def _collapsed_alnum(text: str) -> str:
+    return "".join(ch for ch in (text or "").lower() if ch.isalnum())
+
+
 def _is_similar_or_subset(a: str, b: str) -> bool:
     na, nb = _norm(a), _norm(b)
     if not na or not nb:
         return False
     if na == nb or na in nb or nb in na:
         return True
-    return difflib.SequenceMatcher(None, na, nb).ratio() >= 0.72
+    if difflib.SequenceMatcher(None, na, nb).ratio() >= 0.72:
+        return True
+    ca, cb = _collapsed_alnum(na), _collapsed_alnum(nb)
+    if len(ca) >= 6 and len(cb) >= 6 and (ca in cb or cb in ca or difflib.SequenceMatcher(None, ca, cb).ratio() >= 0.80):
+        return True
+    return False
 
 
 def merge_chunk_transcripts(
@@ -82,14 +91,15 @@ def merge_chunk_transcripts(
                     prev.start_seconds, candidate.start_seconds
                 )
                 gap = candidate.start_seconds - prev.end_seconds
-                if prev.region_id == candidate.region_id and (time_overlap > -0.8) and _is_similar_or_subset(prev.original_text, candidate.original_text):
-                    # Keep the longer / cleaner transcript segment at seam
+                if (time_overlap > -1.2) and _is_similar_or_subset(prev.original_text, candidate.original_text):
+                    # Always preserve full display interval so no subtitle disappears on screen
+                    prev.end_seconds = max(prev.end_seconds, candidate.end_seconds)
                     if len(candidate.original_text) > len(prev.original_text):
                         prev.original_text = candidate.original_text
-                        prev.end_seconds = max(prev.end_seconds, candidate.end_seconds)
                         if candidate.bbox is not None:
                             prev.bbox = candidate.bbox
-                            prev.region_id = candidate.region_id
+                            if prev.region_id == candidate.region_id or candidate.region_id == "bottom":
+                                prev.region_id = candidate.region_id
                     continue
 
                 # Avoid accidental micro-overlap at chunk seam while keeping independent regions intact

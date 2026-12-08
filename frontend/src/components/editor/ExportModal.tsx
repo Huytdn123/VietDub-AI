@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import {
   ChevronDown,
   ChevronUp,
@@ -6,6 +7,7 @@ import {
   Eye,
   Film,
   FileText,
+  Mic,
   RotateCcw,
   ShieldCheck,
   Square,
@@ -63,6 +65,7 @@ export function ExportModal({
   onChangeStyle,
 }: Props) {
   const sourceFormat = ((project?.media?.source_format || 'mp4').toLowerCase() as VideoContainerFmt)
+  const navigate = useNavigate()
 
   // Merged Video Preview state right inside this single Export Modal
   const [showLivePreview, setShowLivePreview] = useState(true)
@@ -102,6 +105,8 @@ export function ExportModal({
   const [textExportRes, setTextExportRes] = useState<{ filename: string; download_url: string; file_size_bytes: number } | null>(null)
   const [videoJob, setVideoJob] = useState<ExportJob | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [audioMode, setAudioMode] = useState<'original' | 'dubbed_only' | 'dubbed_plus_original'>('original')
+  const [dubMixedReady, setDubMixedReady] = useState(false)
 
   const checkpoints = useMemo(() => {
     const picks: Array<{ label: string; time: number }> = []
@@ -141,6 +146,12 @@ export function ExportModal({
     setTextExportRes(null)
     setVideoJob(null)
     setErrorMsg(null)
+    setAudioMode('original')
+    setDubMixedReady(false)
+    api
+      .getProjectDubbing(project.id)
+      .then((res) => setDubMixedReady(Boolean(res?.dubbing_project?.mixed_audio_available)))
+      .catch(() => setDubMixedReady(false))
   }, [open, project?.id])
 
   useEffect(() => {
@@ -195,6 +206,7 @@ export function ExportModal({
           format: videoFormat,
           export_mode: videoMode,
           content_mode: contentMode,
+          audio_mode: audioMode,
           bilingual_order: bilingualOrder,
           output_filename: outputFilename.trim() || undefined,
           output_dir: outputDir.trim() || undefined,
@@ -491,6 +503,36 @@ export function ExportModal({
                   <option value="vietnamese">Tiếng Việt</option>
                   <option value="original">Bản gốc</option>
                   <option value="bilingual">Song ngữ</option>
+                </Select>
+              </div>
+
+              <div className="sm:col-span-2 lg:col-span-3">
+                <Label className="flex items-center justify-between gap-2">
+                  <span>Âm thanh khi xuất video (Lồng tiếng + Phụ đề)</span>
+                  {!dubMixedReady && project?.id && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose()
+                        navigate(`/dubbing/${project.id}`)
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] font-normal text-[#7BA0FF] hover:underline"
+                    >
+                      <Mic className="h-3 w-3" /> Chưa có bản lồng tiếng — Mở Lồng tiếng Local →
+                    </button>
+                  )}
+                </Label>
+                <Select
+                  value={audioMode}
+                  onChange={(e) => setAudioMode(e.target.value as 'original' | 'dubbed_only' | 'dubbed_plus_original')}
+                >
+                  <option value="original">Giữ nguyên âm thanh gốc (Chỉ phụ đề)</option>
+                  <option value="dubbed_only" disabled={!dubMixedReady}>
+                    Vừa lồng tiếng vừa có phụ đề — Thay bằng bản trộn Local TTS {dubMixedReady ? '(Sẵn sàng)' : '(Chưa tạo)'}
+                  </option>
+                  <option value="dubbed_plus_original" disabled={!dubMixedReady}>
+                    Lồng tiếng Local mặc định + Kèm track gốc phụ {dubMixedReady ? '(Sẵn sàng)' : '(Chưa tạo)'}
+                  </option>
                 </Select>
               </div>
             </div>

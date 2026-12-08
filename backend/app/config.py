@@ -92,6 +92,18 @@ class Settings(BaseSettings):
         return self.resolved_storage_dir / "temp"
 
     @property
+    def dubbing_dir(self) -> Path:
+        return self.resolved_storage_dir / "dubbing"
+
+    @property
+    def tts_models_cache_dir(self) -> Path:
+        return self.resolved_storage_dir / "tts_models" / "hf_cache"
+
+    @property
+    def tts_venv_dir(self) -> Path:
+        return (REPO_ROOT / "backend" / ".venv_tts").resolve()
+
+    @property
     def cors_origin_list(self) -> List[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
 
@@ -105,6 +117,8 @@ class Settings(BaseSettings):
             self.subtitles_dir,
             self.exports_dir,
             self.temp_dir,
+            self.dubbing_dir,
+            self.tts_models_cache_dir,
         ):
             d.mkdir(parents=True, exist_ok=True)
 

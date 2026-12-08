@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, Keyboard, RotateCcw, Settings } from 'lucide-react'
+import { AlertTriangle, Cpu, Keyboard, RotateCcw, Settings } from 'lucide-react'
 import { api } from '../lib/api'
 import { SUBTITLE_FONTS } from '../lib/subtitleStyle'
 import {
@@ -48,6 +48,14 @@ export function SettingsPage() {
   const [maxWidthPercent, setMaxWidthPercent] = useState(78)
   const [marginV, setMarginV] = useState(28)
   const [bilingualOrderDefault, setBilingualOrderDefault] = useState<'translated_first' | 'original_first'>('translated_first')
+  const [ttsDefaultEngine, setTtsDefaultEngine] = useState<'vieneu'>('vieneu')
+  const [ttsPrecision, setTtsPrecision] = useState<'int8' | 'fp32'>('int8')
+  const [ttsProfile, setTtsProfile] = useState<'eco' | 'balanced' | 'performance'>('balanced')
+  const [ttsThreads, setTtsThreads] = useState(4)
+  const [ttsRamThresholdMb, setTtsRamThresholdMb] = useState(2048)
+  const [ttsPauseOnExport, setTtsPauseOnExport] = useState(true)
+  const [ttsMaxAutoSpeed, setTtsMaxAutoSpeed] = useState(1.25)
+  const [ttsModelsCacheDir, setTtsModelsCacheDir] = useState('')
   const [savedNotice, setSavedNotice] = useState<string | null>(null)
   const [errorNotice, setErrorNotice] = useState<string | null>(null)
 
@@ -86,6 +94,15 @@ export function SettingsPage() {
     setMaxWidthPercent(assCfg.max_width_percent ?? 78)
     setMarginV(assCfg.margin_v ?? 28)
     setBilingualOrderDefault(assCfg.bilingual_order === 'original_first' ? 'original_first' : 'translated_first')
+    const ltts = cfg.local_tts || {}
+    setTtsDefaultEngine('vieneu')
+    setTtsPrecision(ltts.precision === 'fp32' ? 'fp32' : 'int8')
+    setTtsProfile(ltts.resource_profile === 'eco' || ltts.resource_profile === 'performance' ? ltts.resource_profile : 'balanced')
+    setTtsThreads(Number(ltts.cpu_threads ?? 4))
+    setTtsRamThresholdMb(Number(ltts.ram_pause_threshold_mb ?? 2048))
+    setTtsPauseOnExport(ltts.pause_during_heavy_export !== false)
+    setTtsMaxAutoSpeed(Number(ltts.max_auto_speed ?? 1.25))
+    setTtsModelsCacheDir(String(ltts.models_cache_dir ?? ''))
   }, [cfg])
 
   const conflicts = React.useMemo(() => findShortcutConflicts(shortcuts), [shortcuts])
@@ -187,6 +204,16 @@ export function SettingsPage() {
           max_width_percent: maxWidthPercent,
           margin_v: marginV,
           bilingual_order: bilingualOrderDefault,
+        },
+        local_tts: {
+          default_engine: ttsDefaultEngine,
+          precision: ttsPrecision,
+          resource_profile: ttsProfile,
+          cpu_threads: ttsThreads,
+          ram_pause_threshold_mb: ttsRamThresholdMb,
+          pause_during_heavy_export: ttsPauseOnExport,
+          max_auto_speed: ttsMaxAutoSpeed,
+          models_cache_dir: ttsModelsCacheDir.trim(),
         },
       }),
     onSuccess: (nextCfg) => {
@@ -515,6 +542,64 @@ export function SettingsPage() {
               <p className="text-[11px] text-slate-500">
                 Phím tua / phát video tự động tắt khi bạn đang gõ văn bản để không ảnh hưởng nhập liệu của trình duyệt.
               </p>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="flex items-center gap-2">
+              <Cpu className="h-4 w-4 text-[#7BA0FF]" />
+              <CardTitle>Local TTS &amp; Giới hạn phần cứng (CPU-Only)</CardTitle>
+            </CardHeader>
+            <CardContent className="grid grid-cols-1 gap-4 text-xs sm:grid-cols-2">
+              <div>
+                <Label>Engine Local TTS mặc định</Label>
+                <Select value={ttsDefaultEngine} onChange={(e) => setTtsDefaultEngine(e.target.value as 'vieneu')}>
+                  <option value="vieneu">VieNeu-TTS v3 Turbo (ONNX CPU — Hỗ trợ Voice Clone)</option>
+                </Select>
+              </div>
+              <div>
+                <Label>Độ chính xác ONNX (VieNeu)</Label>
+                <Select value={ttsPrecision} onChange={(e) => setTtsPrecision(e.target.value as 'int8' | 'fp32')}>
+                  <option value="int8">INT8 (Mặc định — Nhẹ RAM 1.3 GB, RTF ~1.0x)</option>
+                  <option value="fp32">FP32 (Độ chính xác gốc — RAM 1.9 GB)</option>
+                </Select>
+              </div>
+              <div>
+                <Label>Resource Profile (CPU/Nhiệt)</Label>
+                <Select
+                  value={ttsProfile}
+                  onChange={(e) => {
+                    const prof = e.target.value as 'eco' | 'balanced' | 'performance'
+                    setTtsProfile(prof)
+                    setTtsThreads(prof === 'eco' ? 2 : prof === 'performance' ? 8 : 4)
+                    setTtsRamThresholdMb(prof === 'eco' ? 2560 : prof === 'performance' ? 1536 : 2048)
+                  }}
+                >
+                  <option value="eco">Eco (2 threads — Tối ưu mát máy)</option>
+                  <option value="balanced">Balanced (4 threads — Mặc định)</option>
+                  <option value="performance">Performance (8 threads — Ưu tiên tốc độ)</option>
+                </Select>
+              </div>
+              <div>
+                <Label>Số CPU threads ONNX (1–16)</Label>
+                <Input type="number" min={1} max={16} value={ttsThreads} onChange={(e) => setTtsThreads(Number(e.target.value))} />
+              </div>
+              <div>
+                <Label>Ngưỡng RAM trống tạm dừng an toàn (MB)</Label>
+                <Input type="number" min={512} max={8192} step={128} value={ttsRamThresholdMb} onChange={(e) => setTtsRamThresholdMb(Number(e.target.value))} />
+              </div>
+              <div>
+                <Label>Giới hạn tự tăng tốc đọc khi khớp phụ đề (1.0x–1.5x)</Label>
+                <Input type="number" min={1.0} max={1.5} step={0.05} value={ttsMaxAutoSpeed} onChange={(e) => setTtsMaxAutoSpeed(Number(e.target.value))} />
+              </div>
+              <div className="sm:col-span-2">
+                <Label>Thư mục lưu cache model TTS (để trống = storage/tts_models/hf_cache)</Label>
+                <Input placeholder="Mặc định: storage/tts_models/hf_cache" value={ttsModelsCacheDir} onChange={(e) => setTtsModelsCacheDir(e.target.value)} />
+              </div>
+              <div className="sm:col-span-2 flex items-center justify-between rounded-lg border border-[#232734] bg-[#0E1016] px-3 py-2.5">
+                <span>Không chạy tổng hợp TTS đồng thời khi đang xuất Video FFmpeg nặng</span>
+                <Switch checked={ttsPauseOnExport} onChange={setTtsPauseOnExport} />
+              </div>
             </CardContent>
           </Card>
 

@@ -14,6 +14,10 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
 from app.models import (
+    DubbingJob,
+    DubbingProject,
+    DubbingSegment,
+    DubbingSpeaker,
     ExportJob,
     Job,
     JobChunk,
@@ -25,6 +29,7 @@ from app.models import (
     SubtitleSuggestion,
     SubtitleTrack,
     TranslationGlossary,
+    TTSVoice,
 )
 from app.security.validators import sanitize_filename
 
@@ -308,6 +313,14 @@ def purge_project_permanently(
         db.execute(delete(Job).where(Job.project_id == project_id))
         db.execute(delete(MediaFile).where(MediaFile.project_id == project_id))
         db.execute(delete(TranslationGlossary).where(TranslationGlossary.project_id == project_id))
+        # Clean project dubbing records and project-scoped cloned voices safely
+        dp_ids = list(db.scalars(select(DubbingProject.id).where(DubbingProject.project_id == project_id)).all())
+        db.execute(delete(DubbingJob).where(DubbingJob.project_id == project_id))
+        if dp_ids:
+            db.execute(delete(DubbingSegment).where(DubbingSegment.dubbing_project_id.in_(dp_ids)))
+            db.execute(delete(DubbingSpeaker).where(DubbingSpeaker.dubbing_project_id.in_(dp_ids)))
+            db.execute(delete(DubbingProject).where(DubbingProject.id.in_(dp_ids)))
+        db.execute(delete(TTSVoice).where(TTSVoice.project_id == project_id))
         db.delete(project)
         db.flush()
 
@@ -344,6 +357,10 @@ def purge_project_permanently(
         proj_media_dir = cfg.media_dir / project_id
         if proj_media_dir.exists():
             _track_delete(proj_media_dir)
+
+        proj_dubbing_dir = cfg.dubbing_dir / project_id
+        if proj_dubbing_dir.exists():
+            _track_delete(proj_dubbing_dir)
 
         # Job chunk folders (chunks/{job_id})
         for jid in job_ids:

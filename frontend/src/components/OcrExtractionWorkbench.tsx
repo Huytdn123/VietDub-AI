@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import { ScanText, Sparkles } from 'lucide-react'
 import { api, MediaFile, SubtitleSegment } from '../lib/api'
 import { formatTimecode } from '../lib/utils'
@@ -37,6 +38,14 @@ export function OcrExtractionWorkbench({
 
   const previewVideoRef = useRef<HTMLVideoElement | null>(null)
   const ocrStatus = media.ocr_status || 'not_run'
+
+  const { data: subData } = useQuery({
+    queryKey: ['subtitles', projectId],
+    queryFn: () => api.getProjectSubtitles(projectId),
+  })
+  const hasVietnameseSubtitles =
+    Boolean(subData?.segments?.some((s) => Boolean(s.translated_text?.trim()))) ||
+    ocrSegments.some((s) => Boolean(s.translated_text?.trim()))
 
   useEffect(() => {
     if (!appSettings) return
@@ -332,7 +341,7 @@ export function OcrExtractionWorkbench({
         )}
       </div>
 
-      {onStartTranslation && (ocrSegments.length > 0 || ocrStatus === 'extracted') && (
+      {onStartTranslation && !hasVietnameseSubtitles && (ocrSegments.length > 0 || ocrStatus === 'extracted') && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs">
           <span className="text-emerald-200">
             Đã trích xuất {ocrSegments.length} câu phụ đề OCR — sẵn sàng dịch sang tiếng Việt.

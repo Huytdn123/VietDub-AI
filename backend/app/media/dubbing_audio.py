@@ -1,0 +1,538 @@
+"""FFmpeg-based audio duration synchronization, dialogue ducking mix, and MP4/audio export for Dubbing."""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from app.config import get_ffmpeg_path, get_ffprobe_path, get_settings
+from app.media.ffmpeg import MediaProcessingError, probe_media
+
+
+def _require_ffmpeg() -> str:
+    exe = get_ffmpeg_path()
+    if not exe:
+        raise MediaProcessingError("Không tìm thấy FFmpeg trên hệ thống.")
+    return exe
+
+
+def _require_ffprobe() -> str:
+    exe = get_ffprobe_path()
+    if not exe:
+        raise MediaProcessingError("Không tìm thấy FFprobe trên hệ thống.")
+    return exe
+
+
+def measure_audio_info(audio_path: Path) -> Dict[str, Any]:
+    """Measure exact duration_ms, sample_rate, and channels using ffprobe."""
+    ffprobe = _require_ffprobe()
+    if not audio_path.is_file():
+        raise MediaProcessingError(f"Không tìm thấy file âm thanh: {audio_path}")
+    cmd = [
+        ffprobe,
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        str(audio_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, shell=False)
+    if proc.returncode != 0:
+        raise MediaProcessingError(f"FFprobe lỗi đọc audio {audio_path.name}: {proc.stderr[-300:]}")
+    data = json.loads(proc.stdout or "{}")
+    fmt = data.get("format") or {}
+    astreams = [s for s in (data.get("streams") or []) if s.get("codec_type") == "audio"]
+    if not astreams:
+        raise MediaProcessingError(f"File {audio_path.name} không chứa stream âm thanh.")
+    dur_sec = float(fmt.get("duration") or astreams[0].get("duration") or 0.0)
+    sr = int(astreams[0].get("sample_rate") or 48000)
+    ch = int(astreams[0].get("channels") or 1)
+    return {
+        "duration_ms": max(1, int(round(dur_sec * 1000.0))),
+        "sample_rate": sr,
+        "channels": ch,
+    }
+
+
+def _build_tempo_filter(rate: float) -> str:
+    """Build chained atempo filters (each step strictly in [0.5, 2.0]) or rubberband."""
+    r = max(0.5, min(2.0, float(rate)))
+    return f"rubberband=tempo={r:.4f}:pitch=1.0"
+
+
+def _build_atempo_fallback(rate: float) -> str:
+    r = max(0.25, min(4.0, float(rate)))
+    parts: List[str] = []
+    while r > 2.0:
+        parts.append("atempo=2.0")
+        r /= 2.0
+    while r < 0.5:
+        parts.append("atempo=0.5")
+        r /= 0.5
+    parts.append(f"atempo={r:.4f}")
+    return ",".join(parts)
+
+
+def time_stretch_wav(src_wav: Path, dst_wav: Path, rate: float) -> Path:
+    """Apply pitch-preserving time stretch via FFmpeg rubberband (fallback atempo), never clipping words."""
+    ffmpeg = _require_ffmpeg()
+    dst_wav.parent.mkdir(parents=True, exist_ok=True)
+    if abs(rate - 1.0) < 0.015:
+        shutil.copyfile(str(src_wav), str(dst_wav))
+        return dst_wav
+
+    for filter_str in (_build_tempo_filter(rate), _build_atempo_fallback(rate)):
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(src_wav),
+            "-af",
+            filter_str,
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            str(dst_wav),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, shell=False)
+        if proc.returncode == 0 and dst_wav.is_file() and dst_wav.stat().st_size > 44:
+            return dst_wav
+
+    raise MediaProcessingError("Không thể chỉnh tốc độ phát audio bằng FFmpeg.")
+
+
+def sync_segment_audio(
+    raw_wav: Path,
+    synced_wav: Path,
+    *,
+    start_ms: int,
+    end_ms: int,
+    next_start_ms: Optional[int] = None,
+    requested_rate: float = 1.0,
+    max_auto_speed: float = 1.25,
+    rate_locked: bool = False,
+) -> Dict[str, Any]:
+    """
+    Synchronize a synthesized segment WAV to its subtitle slot [start_ms, end_ms].
+    - Shorter audio keeps natural timing (silence fills gap when assembled).
+    - Longer audio speeds up gently via rubberband/atempo up to max_auto_speed (default 1.25x).
+    - Never cuts trailing words; returns OVERFLOW warning if still longer than slot.
+    """
+    raw_info = measure_audio_info(raw_wav)
+    raw_dur_ms = int(raw_info["duration_ms"])
+    slot_ms = max(120, int(end_ms) - int(start_ms))
+
+    rate = max(0.75, min(1.5, float(requested_rate or 1.0)))
+    if not rate_locked and raw_dur_ms > slot_ms:
+        needed = raw_dur_ms / float(slot_ms)
+        if needed > rate:
+            rate = min(float(max_auto_speed), needed)
+
+    synced_wav.parent.mkdir(parents=True, exist_ok=True)
+    if abs(rate - 1.0) >= 0.015:
+        time_stretch_wav(raw_wav, synced_wav, rate)
+    else:
+        # Normalize cleanly to 48kHz mono PCM for mixing consistency
+        ffmpeg = _require_ffmpeg()
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(raw_wav),
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            str(synced_wav),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, shell=False)
+        if proc.returncode != 0 or not synced_wav.is_file():
+            shutil.copyfile(str(raw_wav), str(synced_wav))
+
+    synced_info = measure_audio_info(synced_wav)
+    synced_dur_ms = int(synced_info["duration_ms"])
+    eff_start = int(start_ms)
+    eff_end = eff_start + synced_dur_ms
+
+    warning: Optional[str] = None
+    if synced_dur_ms > slot_ms + 120:
+        overflow_ms = synced_dur_ms - slot_ms
+        warning = (
+            f"OVERFLOW: Audio dài hơn phụ đề {overflow_ms} ms "
+            f"(đã tự điều chỉnh tối đa {rate:.2f}x mà không cắt mất cuối câu)."
+        )
+    elif next_start_ms is not None and eff_end > next_start_ms + 80:
+        overlap_ms = eff_end - next_start_ms
+        warning = f"OVERLAP: Audio tràn sang câu kế tiếp {overlap_ms} ms."
+
+    return {
+        "raw_duration_ms": raw_dur_ms,
+        "audio_duration_ms": synced_dur_ms,
+        "effective_start_ms": eff_start,
+        "effective_end_ms": eff_end,
+        "playback_rate": round(rate, 3),
+        "sync_warning": warning,
+        "sample_rate": synced_info["sample_rate"],
+        "channels": synced_info["channels"],
+    }
+
+
+def _mix_segment_batch(
+    batch: List[Dict[str, Any]],
+    out_wav: Path,
+    total_duration_ms: int,
+) -> Path:
+    """Render up to 20 positioned segments into one stem WAV without exceeding Windows CLI limits."""
+    ffmpeg = _require_ffmpeg()
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    dur_sec = max(0.5, total_duration_ms / 1000.0)
+
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-f",
+        "lavfi",
+        "-t",
+        f"{dur_sec:.3f}",
+        "-i",
+        "anullsrc=r=48000:cl=stereo",
+    ]
+    filter_parts: List[str] = ["[0:a]anull[base]"]
+    mix_labels: List[str] = ["[base]"]
+
+    for idx, item in enumerate(batch, start=1):
+        cmd.extend(["-i", str(item["path"])])
+        delay_ms = max(0, int(item["start_ms"]))
+        vol = max(0.0, min(3.0, float(item.get("volume", 1.0))))
+        lbl = f"[seg{idx}]"
+        filter_parts.append(
+            f"[{idx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+            f"volume={vol:.3f},adelay={delay_ms}|{delay_ms}{lbl}"
+        )
+        mix_labels.append(lbl)
+
+    filter_parts.append(f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:normalize=0[out]")
+    cmd.extend([
+        "-filter_complex",
+        ";".join(filter_parts),
+        "-map",
+        "[out]",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-c:a",
+        "pcm_s16le",
+        str(out_wav),
+    ])
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, shell=False)
+    if proc.returncode != 0 or not out_wav.is_file():
+        raise MediaProcessingError(f"Không thể ghép track giọng lồng tiếng: {proc.stderr[-500:]}")
+    return out_wav
+
+
+def build_dialogue_track_wav(
+    items: List[Dict[str, Any]],
+    dialogue_wav: Path,
+    *,
+    total_duration_ms: int,
+    temp_dir: Path,
+) -> Path:
+    """Assemble arbitrarily many dubbed segments into one stereo 48kHz dialogue WAV safely."""
+    valid = [x for x in items if Path(x["path"]).is_file()]
+    ffmpeg = _require_ffmpeg()
+    dialogue_wav.parent.mkdir(parents=True, exist_ok=True)
+    dur_sec = max(0.5, total_duration_ms / 1000.0)
+
+    if not valid:
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-f",
+            "lavfi",
+            "-t",
+            f"{dur_sec:.3f}",
+            "-i",
+            "anullsrc=r=48000:cl=stereo",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            str(dialogue_wav),
+        ]
+        subprocess.run(cmd, check=True, capture_output=True, timeout=60, shell=False)
+        return dialogue_wav
+
+    batch_size = 18
+    if len(valid) <= batch_size:
+        return _mix_segment_batch(valid, dialogue_wav, total_duration_ms)
+
+    stems: List[Path] = []
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        for b_idx in range(0, len(valid), batch_size):
+            stem_out = temp_dir / f"stem_{b_idx // batch_size}.wav"
+            _mix_segment_batch(valid[b_idx : b_idx + batch_size], stem_out, total_duration_ms)
+            stems.append(stem_out)
+
+        cmd = [ffmpeg, "-y"]
+        for st in stems:
+            cmd.extend(["-i", str(st)])
+        labels = "".join(f"[{i}:a]" for i in range(len(stems)))
+        cmd.extend([
+            "-filter_complex",
+            f"{labels}amix=inputs={len(stems)}:duration=first:normalize=0[out]",
+            "-map",
+            "[out]",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            str(dialogue_wav),
+        ])
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, shell=False)
+        if proc.returncode != 0 or not dialogue_wav.is_file():
+            raise MediaProcessingError(f"Không thể tổng hợp dialogue track: {proc.stderr[-500:]}")
+        return dialogue_wav
+    finally:
+        for st in stems:
+            st.unlink(missing_ok=True)
+
+
+def mix_dubbing_audio(
+    *,
+    source_video_path: Optional[Path],
+    dialogue_wav: Path,
+    mixed_out_wav: Path,
+    mix_settings: Dict[str, Any],
+    total_duration_ms: int,
+) -> Path:
+    """
+    Mix dubbed dialogue WAV with original video audio preserving music & SFX cleanly.
+    - Supports multi-track selection via selected_audio_stream.
+    - For single mixed audio track, uses honest sidechaincompress ducking (never claims lossless vocal removal).
+    - Always applies optional alimiter anti-clipping limiter.
+    """
+    ffmpeg = _require_ffmpeg()
+    mixed_out_wav.parent.mkdir(parents=True, exist_ok=True)
+
+    source_mode = str(mix_settings.get("source_mode") or "vocal_removed_bg")
+    tts_vol = max(0.0, min(3.0, float(mix_settings.get("tts_volume", 1.0))))
+    bg_vol = max(0.0, min(2.0, float(mix_settings.get("bg_volume", 0.7))))
+    sfx_vol = max(0.0, min(2.0, float(mix_settings.get("sfx_volume", 0.7))))
+    # Blend music/SFX bed control faithfully against original background bed
+    effective_bg = max(0.0, min(2.0, (bg_vol + sfx_vol) * 0.5))
+    ducking_enabled = bool(mix_settings.get("ducking_enabled", True))
+    ducking_db = float(mix_settings.get("ducking_db", -14.0))
+    attack_ms = max(5, min(500, int(mix_settings.get("ducking_attack_ms", 80))))
+    release_ms = max(20, min(2000, int(mix_settings.get("ducking_release_ms", 220))))
+    limiter_enabled = bool(mix_settings.get("limiter_enabled", True))
+    selected_stream = mix_settings.get("selected_audio_stream")
+
+    has_src_audio = False
+    src_channels = 2
+    if source_video_path and source_video_path.is_file() and source_mode != "tts_only":
+        try:
+            src_probe = probe_media(source_video_path, verify_subtitle_content=False)
+            has_src_audio = src_probe.has_audio and len(src_probe.audio_tracks) > 0
+            if has_src_audio:
+                matched = next(
+                    (t for t in src_probe.audio_tracks if selected_stream is not None and t.index == int(selected_stream)),
+                    src_probe.audio_tracks[0],
+                )
+                src_channels = int(getattr(matched, "channels", 2) or 2)
+        except Exception:
+            has_src_audio = False
+
+    limiter_chain = ",alimiter=limit=0.95:attack=5:release=50" if limiter_enabled else ""
+
+    if not has_src_audio:
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(dialogue_wav),
+            "-af",
+            f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,volume={tts_vol:.3f}{limiter_chain}",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            str(mixed_out_wav),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, shell=False)
+        if proc.returncode != 0 or not mixed_out_wav.is_file():
+            raise MediaProcessingError(f"Không thể xử lý audio lồng tiếng: {proc.stderr[-500:]}")
+        return mixed_out_wav
+
+    map_stream = f"0:{int(selected_stream)}" if selected_stream is not None else "0:a:0"
+    ratio = max(2.0, min(16.0, abs(ducking_db) / 2.2))
+
+    vocal_filter = ""
+    if source_mode == "vocal_removed_bg":
+        if src_channels >= 2:
+            # Suppress center-panned original dialogue while preserving stereo music & SFX
+            vocal_filter = "stereotools=mlev=0.05:slev=1.0,"
+        else:
+            # Mono fallback: attenuate speech formants without cancelling mono bed
+            vocal_filter = "equalizer=f=1200:t=q:w=1.2:g=-14,"
+
+    if ducking_enabled and source_mode != "separate_stem":
+        filter_complex = (
+            f"[{map_stream}]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+            f"{vocal_filter}volume={effective_bg:.3f}[bg_raw];"
+            f"[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+            f"volume={tts_vol:.3f},asplit=2[tts_sc][tts_mix];"
+            f"[bg_raw][tts_sc]sidechaincompress=threshold=0.015:ratio={ratio:.2f}:attack={attack_ms}:release={release_ms}[bg_ducked];"
+            f"[bg_ducked][tts_mix]amix=inputs=2:duration=longest:normalize=0"
+            f"{limiter_chain}[out]"
+        )
+    else:
+        filter_complex = (
+            f"[{map_stream}]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+            f"{vocal_filter}volume={effective_bg:.3f}[bg_raw];"
+            f"[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+            f"volume={tts_vol:.3f}[tts_mix];"
+            f"[bg_raw][tts_mix]amix=inputs=2:duration=longest:normalize=0"
+            f"{limiter_chain}[out]"
+        )
+
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-i",
+        str(source_video_path),
+        "-i",
+        str(dialogue_wav),
+        "-filter_complex",
+        filter_complex,
+        "-map",
+        "[out]",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-c:a",
+        "pcm_s16le",
+        str(mixed_out_wav),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600, shell=False)
+    if proc.returncode != 0 or not mixed_out_wav.is_file():
+        raise MediaProcessingError(f"FFmpeg trộn audio lồng tiếng thất bại: {proc.stderr[-500:]}")
+    return mixed_out_wav
+
+
+def export_dubbed_audio_file(mixed_wav: Path, output_path: Path, fmt: str = "wav") -> Path:
+    ffmpeg = _require_ffmpeg()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ext = fmt.lower().lstrip(".")
+    if ext == "wav":
+        shutil.copyfile(str(mixed_wav), str(output_path))
+        return output_path
+    if ext == "m4a":
+        c_args = ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+    elif ext == "mp3":
+        c_args = ["-c:a", "libmp3lame", "-b:a", "192k"]
+    else:
+        raise MediaProcessingError(f"Định dạng audio export '{fmt}' không được hỗ trợ (hỗ trợ WAV/M4A/MP3).")
+
+    cmd = [ffmpeg, "-y", "-i", str(mixed_wav), "-vn", *c_args, str(output_path)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, shell=False)
+    if proc.returncode != 0 or not output_path.is_file():
+        raise MediaProcessingError(f"Xuất audio {ext.upper()} thất bại: {proc.stderr[-400:]}")
+    return output_path
+
+
+def export_dubbed_video_mp4(
+    *,
+    source_video_path: Path,
+    mixed_wav: Path,
+    output_path: Path,
+    keep_original_audio_track: bool = True,
+) -> Dict[str, Any]:
+    """Export dubbed MP4 preserving original video stream via -c:v copy when compatible."""
+    ffmpeg = _require_ffmpeg()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if output_path.resolve() == source_video_path.resolve():
+        raise MediaProcessingError("Không được ghi đè file video gốc.")
+
+    src_probe = probe_media(source_video_path, verify_subtitle_content=False)
+    src_vcodec = (src_probe.video_codec or "").lower()
+    mp4_copy_ok = src_vcodec in {"h264", "hevc", "h265", "mpeg4", "av1", "vp9"}
+    v_codec_args = ["-c:v", "copy"] if mp4_copy_ok else ["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"]
+
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-i",
+        str(source_video_path.resolve()),
+        "-i",
+        str(mixed_wav.resolve()),
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+    ]
+    include_orig = keep_original_audio_track and src_probe.has_audio
+    if include_orig:
+        cmd.extend(["-map", "0:a:0"])
+
+    cmd.extend([
+        *v_codec_args,
+        "-c:a:0",
+        "aac",
+        "-b:a:0",
+        "192k",
+        "-metadata:s:a:0",
+        "language=vie",
+        "-metadata:s:a:0",
+        "title=Lồng tiếng Tiếng Việt (VietDub AI)",
+        "-disposition:a:0",
+        "default",
+    ])
+    if include_orig:
+        orig_codec = (src_probe.audio_tracks[0].codec or "").lower() if src_probe.audio_tracks else ""
+        a1_codec = "copy" if orig_codec in {"aac", "mp3", "ac3", "eac3"} else "aac"
+        cmd.extend([
+            "-c:a:1",
+            a1_codec,
+            "-metadata:s:a:1",
+            "title=Original Audio",
+            "-disposition:a:1",
+            "0",
+        ])
+
+    cmd.extend(["-movflags", "+faststart", "-shortest", str(output_path.resolve())])
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900, shell=False)
+    if proc.returncode != 0 or not output_path.is_file():
+        output_path.unlink(missing_ok=True)
+        raise MediaProcessingError(f"Xuất MP4 lồng tiếng thất bại: {proc.stderr[-600:]}")
+
+    out_probe = probe_media(output_path, verify_subtitle_content=False)
+    if not out_probe.video_codec or not out_probe.has_audio:
+        raise MediaProcessingError("File MP4 đầu ra thiếu video hoặc audio stream hợp lệ.")
+
+    return {
+        "ok": True,
+        "output_path": str(output_path),
+        "file_size_bytes": output_path.stat().st_size,
+        "video_stream_copied": mp4_copy_ok,
+        "video_codec": out_probe.video_codec,
+        "audio_tracks": [t.__dict__ for t in out_probe.audio_tracks],
+        "duration_seconds": out_probe.duration_seconds,
+    }

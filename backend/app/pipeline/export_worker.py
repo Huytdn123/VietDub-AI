@@ -21,7 +21,7 @@ from app.media.ffmpeg import (
     verify_exported_video,
 )
 from app.media.subtitle_io import extract_tight_ocr_roi_fallback, format_ass, format_srt, format_vtt, to_iso639_2_lang
-from app.models import ExportJob, MediaFile, Project, SubtitleSegment, SubtitleSuggestion, SubtitleTrack
+from app.models import DubbingProject, ExportJob, MediaFile, Project, SubtitleSegment, SubtitleSuggestion, SubtitleTrack
 from app.pipeline.events import job_event_bus
 from app.pipeline.smart_fix import SubtitleLimits, measure_text_metrics
 from app.schemas import ExportQaItem, ExportQaReportOut
@@ -251,6 +251,10 @@ class ExportJobManager:
         self._running: set[str] = set()
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="vietdub-export")
 
+    def has_active_exports(self) -> bool:
+        with self._lock:
+            return len(self._running) > 0
+
     def recover_interrupted_jobs(self) -> None:
         with session_scope() as db:
             rows = db.scalars(select(ExportJob).where(ExportJob.state.in_(["PENDING", "EXPORTING", "VERIFYING"]))).all()
@@ -425,6 +429,13 @@ class ExportJobManager:
             mode = ej.export_mode
             content_mode = ej.content_mode
             project_id = ej.project_id
+            audio_mode = str(options.get("audio_mode") or "original")
+            custom_audio_path: Optional[Path] = None
+            if audio_mode != "original":
+                dp = db.scalar(select(DubbingProject).where(DubbingProject.project_id == project_id))
+                if not dp or not dp.mixed_audio_path or not Path(dp.mixed_audio_path).is_file():
+                    raise RuntimeError("Không tìm thấy file bản trộn audio lồng tiếng của dự án.")
+                custom_audio_path = Path(dp.mixed_audio_path)
 
         if out_path.resolve() == source_video.resolve():
             raise ValidationError("Không cho phép ghi đè file video gốc.")
@@ -482,6 +493,8 @@ class ExportJobManager:
                     progress_cb=_cb,
                     cancel_event=cancel_ev,
                     container_format=fmt,
+                    custom_audio_path=custom_audio_path,
+                    audio_mode=audio_mode,
                 )
             else:
                 # Soft subtitle muxing: SRT for MP4/MOV (mov_text), VTT for WebM, ASS/SRT for MKV
@@ -567,6 +580,8 @@ class ExportJobManager:
                     progress_cb=_cb_soft,
                     cancel_event=cancel_ev,
                     secondary_subtitle=secondary_sub_cfg,
+                    custom_audio_path=custom_audio_path,
+                    audio_mode=audio_mode,
                 )
 
             self._update(

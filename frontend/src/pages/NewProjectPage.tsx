@@ -88,7 +88,6 @@ export function NewProjectPage() {
   const [selectedSubStream, setSelectedSubStream] = useState<string>('')
   const [selectedAudioStream, setSelectedAudioStream] = useState<string>('')
   const [isProbingOcr, setIsProbingOcr] = useState(false)
-  const [showOcrRoiPanel, setShowOcrRoiPanel] = useState(false)
   const [confirmFullAsrFallback, setConfirmFullAsrFallback] = useState(false)
   const [showAdvancedStep2, setShowAdvancedStep2] = useState(false)
   const step2Ref = useRef<HTMLDivElement | null>(null)
@@ -735,7 +734,6 @@ export function NewProjectPage() {
                                   onClick={() => {
                                     setSelectedSubStream(String(t.index))
                                     setSubtitleMode('extract_track')
-                                    setShowOcrRoiPanel(false)
                                     setTranslateEnabled(!(hasPairedViAndOrig || isVietnameseSubTrack(t)))
                                   }}
                                   className="text-[11px] text-[#7BA0FF] hover:underline"
@@ -772,13 +770,6 @@ export function NewProjectPage() {
                           : 'Tự động nhận diện (hoặc Đáy video)'}
                       </strong>
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => setShowOcrRoiPanel((v) => !v)}
-                      className="rounded border border-[#2B3347] bg-[#141926] px-2.5 py-1 text-[11px] font-medium text-[#7BA0FF] hover:border-[#315EFB] hover:text-white"
-                    >
-                      {showOcrRoiPanel ? 'Ẩn chỉnh vùng OCR' : 'Chỉnh / Thêm / Xóa vùng OCR'}
-                    </button>
                   </div>
                 )}
               </div>
@@ -834,7 +825,6 @@ export function NewProjectPage() {
                     onClick={() => {
                       setSubtitleMode('extract_track')
                       setEnableOcrFallback(false)
-                      setShowOcrRoiPanel(false)
                       if (hasPairedViAndOrig || isVietnameseSubTrack(selectedTrackObj)) {
                         setTranslateEnabled(false)
                       }
@@ -893,7 +883,6 @@ export function NewProjectPage() {
                     onClick={() => {
                       setSubtitleMode('transcribe_audio')
                       setEnableOcrFallback(false)
-                      setShowOcrRoiPanel(false)
                     }}
                     className={`flex items-start gap-3 rounded-xl border p-3 text-left transition ${
                       subtitleMode === 'transcribe_audio'
@@ -943,7 +932,7 @@ export function NewProjectPage() {
                   </button>
                 )}
 
-                {project && (showOcrRoiPanel || subtitleMode === 'ocr_burned_in' || subtitleMode === 'ocr_plus_asr') && (
+                {project && (subtitleMode === 'ocr_burned_in' || subtitleMode === 'ocr_plus_asr') && (
                   <div className="rounded-xl border border-[#262E42] bg-[#0C0F17] p-3">
                     <div className="mb-2 flex items-center justify-between gap-2 text-xs">
                       <span className="flex items-center gap-1.5 font-semibold text-white">

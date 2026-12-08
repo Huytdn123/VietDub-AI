@@ -901,10 +901,24 @@ def _auto_detect_roi_box(
     }
 
 
+def _collapsed_alnum(text: str) -> str:
+    return "".join(ch for ch in unicodedata.normalize("NFKC", text or "").lower() if ch.isalnum())
+
+
 def _is_same_or_partial_cue(prev_text: str, cur_text: str, *, had_gap: bool = False) -> bool:
     sim = _text_similarity(prev_text, cur_text)
-    if sim >= (0.92 if had_gap else 0.88):
+    if sim >= (0.86 if had_gap else 0.80):
         return True
+    ca = _collapsed_alnum(prev_text)
+    cb = _collapsed_alnum(cur_text)
+    if ca and cb:
+        csim = difflib.SequenceMatcher(None, ca, cb).ratio()
+        if csim >= (0.88 if had_gap else 0.82):
+            return True
+        if len(ca) >= 6 and len(cb) >= 6 and (ca in cb or cb in ca):
+            cratio = min(len(ca), len(cb)) / max(len(ca), len(cb))
+            if cratio >= (0.72 if had_gap else 0.55):
+                return True
     if had_gap:
         return False
     na = _normalize_ocr_text(prev_text).lower()
@@ -913,6 +927,19 @@ def _is_same_or_partial_cue(prev_text: str, cur_text: str, *, had_gap: bool = Fa
         ratio = min(len(na), len(nb)) / max(len(na), len(nb))
         return ratio >= 0.55
     return False
+
+
+def _pick_cleaner_cue_text(a: str, b: str) -> str:
+    """Keep the cleaner/more complete OCR text without adopting spurious 1-token noise prefixes."""
+    la = [ln.strip() for ln in _normalize_ocr_text(a).splitlines() if ln.strip()]
+    lb = [ln.strip() for ln in _normalize_ocr_text(b).splitlines() if ln.strip()]
+    if len(la) > 1 and lb and _is_same_or_partial_cue("\n".join(la[1:]), b):
+        if len(_collapsed_alnum(la[0])) <= 8 and not any(ch.islower() for ch in la[0]):
+            return b
+    if len(lb) > 1 and la and _is_same_or_partial_cue(a, "\n".join(lb[1:])):
+        if len(_collapsed_alnum(lb[0])) <= 8 and not any(ch.islower() for ch in lb[0]):
+            return a
+    return b if len(b) > len(a) else a
 
 
 def extract_burned_in_subtitles_ocr_with_report(
@@ -1205,6 +1232,19 @@ def extract_burned_in_subtitles_ocr_with_report(
                         report.rejection_reasons["static_watermark"] = report.rejection_reasons.get("static_watermark", 0) + 1
                     continue
                 bbox_dict, reg_id = _qbox_to_video_bbox(qb)
+                if (
+                    reg_id == "top"
+                    and span_dur <= 0.35
+                    and len(scores) <= 1
+                    and len(cleaned.split()) == 1
+                    and len(cleaned) <= 8
+                    and cleaned.isupper()
+                    and not any(p in cleaned for p in ".?!,:")
+                ):
+                    if track_rejects:
+                        report.filtered_out += 1
+                        report.rejection_reasons["single_frame_noise"] = report.rejection_reasons.get("single_frame_noise", 0) + 1
+                    continue
                 filtered_spans.append((start, end, cleaned, avg_sc, bbox_dict, reg_id))
 
             built: List[SubtitleCue] = []
@@ -1217,13 +1257,14 @@ def extract_burned_in_subtitles_ocr_with_report(
                     rel_end = round(rel_start + 0.25, 3)
                 if (
                     built
-                    and built[-1].region_id == reg_id
-                    and _text_similarity(built[-1].original_text, cleaned) >= 0.92
-                    and (rel_start - built[-1].end_seconds) <= 0.45
+                    and (
+                        _is_same_or_partial_cue(built[-1].original_text, cleaned, had_gap=False)
+                        or _text_similarity(built[-1].original_text, cleaned) >= 0.80
+                    )
+                    and (rel_start - built[-1].end_seconds) <= 1.2
                 ):
                     built[-1].end_seconds = round(max(built[-1].end_seconds, rel_end), 3)
-                    if len(cleaned) > len(built[-1].original_text):
-                        built[-1].original_text = cleaned
+                    built[-1].original_text = _pick_cleaner_cue_text(built[-1].original_text, cleaned)
                     if bbox_dict is not None:
                         if built[-1].bbox is not None:
                             pb = built[-1].bbox
@@ -1240,7 +1281,8 @@ def extract_burned_in_subtitles_ocr_with_report(
                             }
                         else:
                             built[-1].bbox = bbox_dict
-                        built[-1].region_id = reg_id
+                        if built[-1].region_id == reg_id or reg_id == "bottom":
+                            built[-1].region_id = reg_id
                     built[-1].confidence = round(((built[-1].confidence or sc) + sc) / 2.0, 3)
                 else:
                     if built and built[-1].region_id == reg_id and rel_start < built[-1].end_seconds:
@@ -1441,9 +1483,9 @@ def extract_burned_in_subtitles_ocr_with_report(
                         report.frames_with_text += 1
                         consecutive_empty = 0
 
-                        # Single midpoint onset refinement when exiting empty/backoff jump (> preset threshold)
+                        # Single midpoint onset refinement so 0.25-0.4s brief cues are never clipped
                         refined_start = t_sec
-                        if active_start is None and prev_checked_t is not None and (t_sec - prev_checked_t) > preset["midpoint_min_gap"]:
+                        if active_start is None and prev_checked_t is not None and (t_sec - prev_checked_t) >= min(0.40, float(preset["midpoint_min_gap"])):
                             mid_t = round((prev_checked_t + t_sec) / 2.0, 3)
                             try:
                                 cap.set(cv2.CAP_PROP_POS_MSEC, mid_t * 1000.0)
@@ -1491,7 +1533,7 @@ def extract_burned_in_subtitles_ocr_with_report(
                                 acy = (active_qbox[1] + active_qbox[3]) / float(_QBOX_SCALE * 2)
                                 dcx = (detected_qbox[0] + detected_qbox[2]) / float(_QBOX_SCALE * 2)
                                 dcy = (detected_qbox[1] + detected_qbox[3]) / float(_QBOX_SCALE * 2)
-                                if abs(dcx - acx) > 0.14 or abs(dcy - acy) > 0.14:
+                                if (abs(dcx - acx) > 0.35 or abs(dcy - acy) > 0.35) and _text_similarity(active_text, detected_text) < 0.90:
                                     moved_far = True
                                 else:
                                     # Expand outward cleanly across same continuous cue so horizontal edges never shrink
@@ -1514,8 +1556,7 @@ def extract_burned_in_subtitles_ocr_with_report(
                             else:
                                 active_last_seen_t = t_sec
                                 active_scores.extend(kept_scores)
-                                if len(detected_text) > len(active_text):
-                                    active_text = detected_text
+                                active_text = _pick_cleaner_cue_text(active_text, detected_text)
                             if detected_ubox is not None:
                                 active_ubox = detected_ubox
                                 active_box_patch = _extract_box_patch(roi, detected_ubox)

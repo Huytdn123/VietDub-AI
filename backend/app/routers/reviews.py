@@ -386,6 +386,16 @@ def start_video_export_job(project_id: str, payload: ExportVideoRequest, db: Ses
     if "preset" not in payload.model_fields_set and payload.quality == "original":
         resolved_preset = "fast"
 
+    if payload.audio_mode != "original":
+        from app.models import DubbingProject
+
+        dp = db.scalar(select(DubbingProject).where(DubbingProject.project_id == project_id))
+        if not dp or not dp.mixed_audio_path or not Path(dp.mixed_audio_path).is_file():
+            raise HTTPException(
+                status_code=400,
+                detail="Dự án chưa có bản trộn audio lồng tiếng Local TTS. Hãy tạo giọng và trộn audio ở trang Lồng tiếng trước.",
+            )
+
     options = {
         "ass_style": merged_ass_style,
         "bilingual_order": payload.bilingual_order,
@@ -393,6 +403,7 @@ def start_video_export_job(project_id: str, payload: ExportVideoRequest, db: Ses
         "quality": payload.quality,
         "crf": resolved_crf,
         "preset": resolved_preset,
+        "audio_mode": payload.audio_mode,
     }
     ej = ExportJob(
         project_id=project_id,

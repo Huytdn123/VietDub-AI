@@ -14,6 +14,7 @@ import {
   ListChecks,
   Maximize2,
   Merge,
+  Mic,
   Minimize2,
   Move,
   Palette,
@@ -114,6 +115,19 @@ export function SubtitleEditorPage() {
     queryFn: () => api.getProjectSubtitles(activeProjectId),
     enabled: Boolean(activeProjectId),
   })
+
+  const { data: dubbingInfo } = useQuery({
+    queryKey: ['dubbing-project', activeProjectId],
+    queryFn: () => api.getProjectDubbing(activeProjectId),
+    enabled: Boolean(activeProjectId),
+    retry: false,
+  })
+  const dubMixedAvailable = Boolean(dubbingInfo?.dubbing_project?.mixed_audio_available)
+  const dubSourceMode = dubbingInfo?.dubbing_project?.mix_settings?.source_mode || 'vocal_removed_bg'
+  const [dubDemoActive, setDubDemoActive] = useState(false)
+  const [dubAudioBust, setDubAudioBust] = useState(0)
+  const [remuxingTtsOnly, setRemuxingTtsOnly] = useState(false)
+  const dubAudioRef = useRef<HTMLAudioElement | null>(null)
 
   const { data: changeHistory = [], refetch: refetchHistory } = useQuery({
     queryKey: ['history', activeProjectId],
@@ -229,6 +243,33 @@ export function SubtitleEditorPage() {
       setSegments([])
     }
   }, [subData, activeProjectId])
+
+  useEffect(() => {
+    setDubDemoActive(false)
+  }, [activeProjectId])
+
+  useEffect(() => {
+    const audio = dubAudioRef.current
+    const video = videoRef.current
+    if (!dubDemoActive || !dubMixedAvailable) {
+      if (audio) audio.pause()
+      if (video) video.muted = false
+      return
+    }
+    if (video) {
+      video.muted = true
+    }
+    if (!audio) return
+    audio.volume = Math.max(0, Math.min(1, volumePct / 100))
+    if (Math.abs(audio.currentTime - currentTime) > 0.35) {
+      audio.currentTime = currentTime
+    }
+    if (isPlaying) {
+      void audio.play().catch(() => {})
+    } else {
+      audio.pause()
+    }
+  }, [dubDemoActive, dubMixedAvailable, isPlaying, currentTime, volumePct])
 
   const isBurnedInOcrProject = useMemo(
     () =>
@@ -838,6 +879,36 @@ export function SubtitleEditorPage() {
               </option>
             ))}
           </Select>
+          {(subData?.tracks?.length ?? 0) > 0 && (
+            <Select
+              className="w-60"
+              aria-label="Chọn phụ đề"
+              title="Chọn track phụ đề đang chỉnh sửa"
+              value={subData?.active_track?.id || ''}
+              onChange={async (e) => {
+                const nextTrackId = e.target.value
+                if (!activeProjectId || !nextTrackId || nextTrackId === subData?.active_track?.id) return
+                try {
+                  await handleManualSaveAll()
+                  await api.activateTrack(activeProjectId, nextTrackId)
+                  await Promise.all([
+                    qc.invalidateQueries({ queryKey: ['subtitles', activeProjectId] }),
+                    qc.invalidateQueries({ queryKey: ['dubbing-project', activeProjectId] }),
+                    qc.invalidateQueries({ queryKey: ['projects'] }),
+                  ])
+                  setSuccessNotice('Đã chuyển sang bản phụ đề đã chọn.')
+                } catch (err) {
+                  setErrorNotice((err as Error).message)
+                }
+              }}
+            >
+              {(subData?.tracks || []).map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name} ({t.language})
+                </option>
+              ))}
+            </Select>
+          )}
           <Badge tone={saveState === 'saved' ? 'success' : saveState === 'saving' ? 'accent' : 'warning'}>
             {saveState === 'saved' ? (
               <>
@@ -1218,6 +1289,64 @@ export function SubtitleEditorPage() {
               <Button size="sm" variant="outline" onClick={() => handleJumpPrevNext(1)} disabled={segments.length === 0}>
                 Câu sau <ChevronRight className="h-3.5 w-3.5" />
               </Button>
+              {dubMixedAvailable && (
+                <Button
+                  size="sm"
+                  variant={dubDemoActive ? 'primary' : 'outline'}
+                  onClick={() => setDubDemoActive((v) => !v)}
+                  title="Phát bản lồng tiếng Local TTS thay cho âm thanh gốc của video"
+                >
+                  <Volume2 className="h-3.5 w-3.5" />
+                  {dubDemoActive ? 'Đang phát lồng tiếng' : 'Nghe lồng tiếng'}
+                </Button>
+              )}
+              {dubMixedAvailable && dubSourceMode === 'original_ducking' && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={remuxingTtsOnly}
+                  title="Bản trộn hiện đang giữ giọng gốc — bấm để tách giọng gốc, chỉ giữ nhạc nền/SFX và giọng Việt"
+                  onClick={async () => {
+                    if (!activeProjectId) return
+                    setRemuxingTtsOnly(true)
+                    try {
+                      const prevMix = dubbingInfo?.dubbing_project?.mix_settings || {}
+                      await api.updateProjectDubbingSettings(activeProjectId, {
+                        mix_settings: { ...prevMix, source_mode: 'vocal_removed_bg' },
+                      })
+                      await api.mixProjectDubbing(activeProjectId)
+                      setTimeout(async () => {
+                        await qc.invalidateQueries({ queryKey: ['dubbing-project', activeProjectId] })
+                        setDubAudioBust(Date.now())
+                        setRemuxingTtsOnly(false)
+                        setSuccessNotice('Đã trộn lại: tách giọng gốc, chỉ giữ nhạc nền/SFX và giọng lồng tiếng.')
+                      }, 1800)
+                    } catch (err) {
+                      setRemuxingTtsOnly(false)
+                      setErrorNotice((err as Error).message)
+                    }
+                  }}
+                >
+                  {remuxingTtsOnly ? 'Đang tách giọng gốc...' : 'Tách giọng gốc'}
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={!activeProjectId || segments.length === 0}
+                onClick={() => navigate(`/dubbing/${activeProjectId}`)}
+                title="Mở trang chỉnh Lồng tiếng Local TTS cho dự án này"
+              >
+                <Mic className="h-3.5 w-3.5 text-[#7BA0FF]" /> Chỉnh lồng tiếng
+              </Button>
+              {dubMixedAvailable && activeProjectId && (
+                <audio
+                  ref={dubAudioRef}
+                  src={`/api/projects/${activeProjectId}/dubbing/mixed-audio?v=${dubAudioBust}`}
+                  preload="auto"
+                  className="hidden"
+                />
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">

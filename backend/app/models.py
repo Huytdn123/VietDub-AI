@@ -313,3 +313,153 @@ class ExportJob(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), default=None, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class DubbingProject(Base):
+    __tablename__ = "dubbing_projects"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    track_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
+    approval_mode: Mapped[str] = mapped_column(String(32), default="approved_only", nullable=False)
+    mode: Mapped[str] = mapped_column(String(32), default="single_voice", nullable=False)
+    provider: Mapped[str] = mapped_column(String(32), default="vieneu", nullable=False)
+    model_id: Mapped[str] = mapped_column(String(128), default="v3-turbo-int8", nullable=False)
+    language_code: Mapped[str] = mapped_column(String(16), default="vi-VN", nullable=False)
+    default_voice_id: Mapped[str] = mapped_column(String(64), default="Hải Đăng", nullable=False)
+    default_style: Mapped[str] = mapped_column(String(32), default="neutral", nullable=False)
+    default_speech_rate: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="DRAFT", nullable=False)
+    mix_settings_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    separated_bg_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    separated_vocals_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    separation_mode: Mapped[str] = mapped_column(String(48), default="original_ducking", nullable=False)
+    separation_quality_note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    mixed_audio_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    legacy_gemini_migrated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+    speakers: Mapped[list["DubbingSpeaker"]] = relationship(
+        back_populates="dubbing_project", cascade="all, delete-orphan"
+    )
+    segments: Mapped[list["DubbingSegment"]] = relationship(
+        back_populates="dubbing_project", cascade="all, delete-orphan", order_by="DubbingSegment.segment_index"
+    )
+    jobs: Mapped[list["DubbingJob"]] = relationship(
+        back_populates="dubbing_project", cascade="all, delete-orphan"
+    )
+
+
+class DubbingSpeaker(Base):
+    __tablename__ = "dubbing_speakers"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    dubbing_project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("dubbing_projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    speaker_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    display_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    provider_id: Mapped[str] = mapped_column(String(32), default="vieneu", nullable=False)
+    model_id: Mapped[str] = mapped_column(String(128), default="v3-turbo-int8", nullable=False)
+    voice_id: Mapped[str] = mapped_column(String(64), default="Hải Đăng", nullable=False)
+    reference_audio_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    voice_inconsistency_warning: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    default_style: Mapped[str] = mapped_column(String(32), default="neutral", nullable=False)
+    speech_rate: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
+    volume: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+    dubbing_project: Mapped["DubbingProject"] = relationship(back_populates="speakers")
+
+
+class DubbingSegment(Base):
+    __tablename__ = "dubbing_segments"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    dubbing_project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("dubbing_projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    subtitle_segment_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    track_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    region_id: Mapped[str] = mapped_column(String(48), default="default", nullable=False)
+    segment_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_text: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    translated_text: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    review_status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    start_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    end_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    speaker_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    voice_id: Mapped[str] = mapped_column(String(64), default="Hải Đăng", nullable=False)
+    style: Mapped[str] = mapped_column(String(32), default="neutral", nullable=False)
+    provider: Mapped[str] = mapped_column(String(32), default="vieneu", nullable=False)
+    model_id: Mapped[str] = mapped_column(String(128), default="v3-turbo-int8", nullable=False)
+    cache_key: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    audio_asset_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    synced_audio_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    audio_duration_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    effective_start_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    effective_end_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    playback_rate: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
+    volume: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
+    offset_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    generation_status: Mapped[str] = mapped_column(String(32), default="PENDING", nullable=False)
+    sync_warning: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    rate_locked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+    dubbing_project: Mapped["DubbingProject"] = relationship(back_populates="segments")
+
+
+class DubbingJob(Base):
+    __tablename__ = "dubbing_jobs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    dubbing_project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("dubbing_projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    project_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    job_type: Mapped[str] = mapped_column(String(32), default="generate", nullable=False)
+    state: Mapped[str] = mapped_column(String(32), default="PENDING", nullable=False, index=True)
+    progress_percent: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    current_step_message: Mapped[str] = mapped_column(String(512), default="Đang chờ tạo giọng đọc", nullable=False)
+    total_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    completed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    output_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    options_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+    dubbing_project: Mapped["DubbingProject"] = relationship(back_populates="jobs")
+
+
+class TTSVoice(Base):
+    __tablename__ = "tts_voices"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    voice_id: Mapped[str] = mapped_column(String(96), unique=True, nullable=False, index=True)
+    provider_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    model_version: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    display_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    gender: Mapped[Optional[str]] = mapped_column(String(24), nullable=True)
+    language: Mapped[str] = mapped_column(String(32), default="vi", nullable=False)
+    accent: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    voice_type: Mapped[str] = mapped_column(String(24), default="CLONED", nullable=False)
+    project_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True, index=True)
+    allow_global_reuse: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    reference_audio_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    clip_start_sec: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    clip_end_sec: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    latent_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    metadata_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

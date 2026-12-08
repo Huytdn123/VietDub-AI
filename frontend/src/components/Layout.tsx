@@ -6,6 +6,7 @@ import {
   Cpu,
   FolderKanban,
   LayoutDashboard,
+  Mic,
   PlusCircle,
   ScrollText,
   Settings,
@@ -19,6 +20,7 @@ const NAV_ITEMS = [
   { to: '/new', label: 'Tạo dự án mới', icon: PlusCircle },
   { to: '/projects', label: 'Dự án', icon: FolderKanban },
   { to: '/editor', label: 'Trình chỉnh sửa phụ đề', icon: Captions },
+  { to: '/dubbing', label: 'Lồng tiếng Local', icon: Mic },
   { to: '/providers', label: 'Nhà cung cấp AI', icon: Cpu },
   { to: '/settings', label: 'Cài đặt', icon: Settings },
   { to: '/logs', label: 'Nhật ký', icon: ScrollText },
@@ -33,6 +35,7 @@ export function Layout() {
 
   const ffmpegReady = Boolean(health?.tools?.ffmpeg?.available)
   const geminiReady = Boolean(health?.providers?.gemini?.configured)
+  const localTts = health?.providers?.local_tts
 
   return (
     <div className="flex min-h-screen bg-[#0B0C10] text-slate-100">
@@ -89,9 +92,15 @@ export function Layout() {
                 {geminiReady ? 'Đã cấu hình' : 'Chưa nhập'}
               </span>
             </div>
+            <div className="flex items-center justify-between">
+              <span>Local TTS Worker</span>
+              <span className={localTts?.installed ? 'text-emerald-400' : 'text-slate-400'}>
+                {localTts?.state || (localTts?.installed ? 'STOPPED' : 'Chưa cài')}
+              </span>
+            </div>
           </div>
           <div className="rounded-md border border-[#232734] bg-[#12141B] px-2.5 py-2 text-[11px] leading-relaxed text-slate-400">
-            Chế độ thuần phụ đề: không tạo giọng đọc TTS hay lồng tiếng mới.
+            Lồng tiếng 100% Local ONNX CPU (không tốn quota cloud).
           </div>
         </div>
       </aside>
