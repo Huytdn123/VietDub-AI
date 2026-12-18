@@ -8,7 +8,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import FileResponse
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 from sse_starlette.sse import EventSourceResponse
 
 from app.database import get_db
@@ -266,9 +266,22 @@ def batch_suggestions(project_id: str, payload: SuggestionBatchRequest, db: Sess
 def list_change_history(project_id: str, db: Session = Depends(get_db)):
     rows = db.scalars(
         select(SubtitleChangeHistory)
+        .options(
+            load_only(
+                SubtitleChangeHistory.id,
+                SubtitleChangeHistory.project_id,
+                SubtitleChangeHistory.track_id,
+                SubtitleChangeHistory.segment_id,
+                SubtitleChangeHistory.suggestion_id,
+                SubtitleChangeHistory.action,
+                SubtitleChangeHistory.summary,
+                SubtitleChangeHistory.is_undone,
+                SubtitleChangeHistory.created_at,
+            )
+        )
         .where(SubtitleChangeHistory.project_id == project_id)
         .order_by(SubtitleChangeHistory.created_at.desc())
-        .limit(50)
+        .limit(20)
     ).all()
     return [SubtitleChangeHistoryOut.model_validate(r) for r in rows]
 

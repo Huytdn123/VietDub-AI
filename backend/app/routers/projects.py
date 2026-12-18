@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+from email.utils import formatdate
 import json
 import mimetypes
 import os
 from pathlib import Path
 from typing import List
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -127,7 +128,6 @@ def create_project(payload: ProjectCreate, db: Session = Depends(get_db)):
 
 @router.get("/projects", response_model=List[ProjectSummaryOut])
 def list_projects(db: Session = Depends(get_db)):
-    purge_orphaned_project_storage(db, settings=get_settings(), min_age_seconds=10.0)
     projects = db.scalars(select(Project).order_by(Project.updated_at.desc())).all()
     return [serialize_project_summary(db, p) for p in projects]
 
@@ -677,7 +677,7 @@ def import_external_subtitle(
     }
 
 
-@router.get("/projects/{project_id}/video")
+@router.api_route("/projects/{project_id}/video", methods=["GET", "HEAD"])
 def stream_project_video(project_id: str, request: Request, db: Session = Depends(get_db)):
     if is_project_deleting(project_id):
         raise HTTPException(status_code=404, detail="Dự án đang được xóa.")
@@ -688,18 +688,36 @@ def stream_project_video(project_id: str, request: Request, db: Session = Depend
     if not file_path.is_file():
         raise HTTPException(status_code=404, detail="Không tìm thấy file video trên ổ đĩa.")
 
-    file_size = file_path.stat().st_size
+    stat_res = file_path.stat()
+    file_size = stat_res.st_size
+    etag = f'W/"{file_size}-{stat_res.st_mtime_ns}"'
+    last_modified = formatdate(stat_res.st_mtime, usegmt=True)
+    cache_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=3600",
+        "ETag": etag,
+        "Last-Modified": last_modified,
+    }
+    inm = request.headers.get("if-none-match")
+    if inm and (inm.strip() == etag or etag in [t.strip() for t in inm.split(",")]):
+        return Response(status_code=304, headers=cache_headers)
+
     range_header = request.headers.get("range")
     content_type = media.mime_type or "video/mp4"
+    is_head = request.method == "HEAD"
 
     if not range_header:
+        full_headers = {**cache_headers, "Content-Length": str(file_size)}
+        if is_head:
+            return Response(status_code=200, media_type=content_type, headers=full_headers)
+
         def _iter_full():
             if not register_video_stream(project_id):
                 return
             try:
                 with file_path.open("rb") as f:
                     while not is_project_deleting(project_id):
-                        chunk = f.read(1024 * 1024)
+                        chunk = f.read(512 * 1024)
                         if not chunk:
                             break
                         yield chunk
@@ -709,7 +727,7 @@ def stream_project_video(project_id: str, request: Request, db: Session = Depend
         return StreamingResponse(
             _iter_full(),
             media_type=content_type,
-            headers={"Accept-Ranges": "bytes", "Content-Length": str(file_size)},
+            headers=full_headers,
         )
 
     try:
@@ -726,6 +744,13 @@ def stream_project_video(project_id: str, request: Request, db: Session = Depend
         raise HTTPException(status_code=416, detail="Invalid Range header")
 
     chunk_len = end - start + 1
+    headers = {
+        **cache_headers,
+        "Content-Range": f"bytes {start}-{end}/{file_size}",
+        "Content-Length": str(chunk_len),
+    }
+    if is_head:
+        return Response(status_code=206, media_type=content_type, headers=headers)
 
     def _iter_range():
         if not register_video_stream(project_id):
@@ -735,7 +760,7 @@ def stream_project_video(project_id: str, request: Request, db: Session = Depend
                 f.seek(start)
                 remaining = chunk_len
                 while remaining > 0 and not is_project_deleting(project_id):
-                    data = f.read(min(1024 * 1024, remaining))
+                    data = f.read(min(256 * 1024, remaining))
                     if not data:
                         break
                     remaining -= len(data)
@@ -743,11 +768,6 @@ def stream_project_video(project_id: str, request: Request, db: Session = Depend
         finally:
             unregister_video_stream(project_id)
 
-    headers = {
-        "Content-Range": f"bytes {start}-{end}/{file_size}",
-        "Accept-Ranges": "bytes",
-        "Content-Length": str(chunk_len),
-    }
     return StreamingResponse(_iter_range(), status_code=206, media_type=content_type, headers=headers)
 
 

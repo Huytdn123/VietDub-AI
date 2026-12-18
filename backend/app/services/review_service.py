@@ -4,7 +4,7 @@ import json
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app.models import (
     SubtitleChangeHistory,
@@ -125,6 +125,9 @@ def _reindex_and_validate(db: Session, track_id: str) -> None:
     db.flush()
 
 
+MAX_HISTORY_PER_TRACK = 20
+
+
 def record_change_history(
     db: Session,
     *,
@@ -160,6 +163,17 @@ def record_change_history(
     )
     db.add(entry)
     db.flush()
+    stale_rows = db.scalars(
+        select(SubtitleChangeHistory)
+        .options(load_only(SubtitleChangeHistory.id))
+        .where(SubtitleChangeHistory.track_id == track_id)
+        .order_by(SubtitleChangeHistory.created_at.desc())
+        .offset(MAX_HISTORY_PER_TRACK)
+    ).all()
+    for stale in stale_rows:
+        db.delete(stale)
+    if stale_rows:
+        db.flush()
     return entry
 
 

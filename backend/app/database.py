@@ -236,6 +236,10 @@ def _ensure_column_migrations(engine: Engine) -> None:
                 WHERE lower(provider) = 'gemini' OR lower(model_id) LIKE '%gemini%'
                 """
             )
+        if "subtitle_segments" in tbls:
+            conn.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_subtitle_segments_track_idx ON subtitle_segments(track_id, segment_index)"
+            )
 
 
 def init_db() -> None:
