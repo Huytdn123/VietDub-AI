@@ -97,6 +97,67 @@ def _ensure_column_migrations(engine: Engine) -> None:
             row[0]
             for row in conn.exec_driver_sql("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
+        if "provider_settings" in tbls:
+            row = conn.exec_driver_sql(
+                "SELECT value_json FROM provider_settings WHERE key = 'app_settings'"
+            ).fetchone()
+            if row and row[0]:
+                try:
+                    import json as _json
+
+                    cfg_obj = _json.loads(row[0])
+                    if isinstance(cfg_obj, dict):
+                        changed_cfg = False
+                        if cfg_obj.get("subtitle_max_chars_per_line") == 42:
+                            cfg_obj["subtitle_max_chars_per_line"] = 54
+                            changed_cfg = True
+                        ass_obj = cfg_obj.get("ass_style")
+                        if isinstance(ass_obj, dict) and ass_obj.get("max_width_percent") == 78:
+                            ass_obj["max_width_percent"] = 92
+                            changed_cfg = True
+                        if changed_cfg:
+                            conn.exec_driver_sql(
+                                "UPDATE provider_settings SET value_json = :vj WHERE key = 'app_settings'",
+                                {"vj": _json.dumps(cfg_obj, ensure_ascii=False)},
+                            )
+                except Exception:
+                    pass
+        if "projects" in tbls:
+            rows = conn.exec_driver_sql("SELECT id, subtitle_style_json FROM projects").fetchall()
+            for pid, raw_style in rows:
+                if not raw_style:
+                    continue
+                try:
+                    import json as _json
+
+                    sobj = _json.loads(raw_style)
+                    if isinstance(sobj, dict) and sobj.get("max_width_percent") == 78:
+                        sobj["max_width_percent"] = 92
+                        conn.exec_driver_sql(
+                            "UPDATE projects SET subtitle_style_json = :sj WHERE id = :pid",
+                            {"sj": _json.dumps(sobj, ensure_ascii=False), "pid": pid},
+                        )
+                except Exception:
+                    pass
+        if "subtitle_segments" in tbls:
+            bad_bboxes = conn.exec_driver_sql(
+                "SELECT id, original_text, bbox_json FROM subtitle_segments WHERE bbox_json IS NOT NULL"
+            ).fetchall()
+            for seg_id, orig_txt, raw_bb in bad_bboxes:
+                try:
+                    import json as _json
+
+                    bb = _json.loads(raw_bb)
+                    if isinstance(bb, dict):
+                        bh = float(bb.get("h", 0.0))
+                        lines = [ln for ln in str(orig_txt or "").splitlines() if ln.strip()]
+                        if bh > 0.35 and len(lines) <= 3:
+                            conn.exec_driver_sql(
+                                "UPDATE subtitle_segments SET bbox_json = NULL WHERE id = :sid",
+                                {"sid": seg_id},
+                            )
+                except Exception:
+                    pass
         if "dubbing_projects" in tbls:
             dp_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(dubbing_projects)").fetchall()}
             if "legacy_gemini_migrated" not in dp_cols:
@@ -143,6 +204,11 @@ def _ensure_column_migrations(engine: Engine) -> None:
                 """
             )
         if "dubbing_segments" in tbls:
+            dseg_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(dubbing_segments)").fetchall()}
+            if "prosody_json" not in dseg_cols:
+                conn.exec_driver_sql(
+                    "ALTER TABLE dubbing_segments ADD COLUMN prosody_json TEXT"
+                )
             # Preserve completed/synced legacy cached audio files on disk for reference while marking
             # un-generated legacy Gemini segments cleanly for Local TTS.
             conn.exec_driver_sql(

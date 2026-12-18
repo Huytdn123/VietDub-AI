@@ -22,6 +22,8 @@ class AdaptiveMaskLayout:
     ass_alignment: int
     radius_px: int
     mask_color_ass: str
+    max_box_w: int = 0
+    expanded_horizontally: bool = False
 
 
 def _is_cjk_char(ch: str) -> bool:
@@ -35,7 +37,7 @@ def _is_cjk_char(ch: str) -> bool:
     )
 
 
-def estimate_text_width_px(text: str, font_px: float) -> float:
+def estimate_text_width_px(text: str, font_px: float, bold_factor: float = 1.0) -> float:
     if not text:
         return 0.0
     total = 0.0
@@ -52,14 +54,14 @@ def estimate_text_width_px(text: str, font_px: float) -> float:
             total += font_px * 0.65
         else:
             total += font_px * 0.54
-    return total
+    return total * bold_factor
 
 
-def wrap_paragraph_balanced(paragraph: str, font_px: float, max_text_w: float) -> List[str]:
+def wrap_paragraph_balanced(paragraph: str, font_px: float, max_text_w: float, bold_factor: float = 1.0) -> List[str]:
     clean = " ".join((paragraph or "").split())
     if not clean:
         return []
-    if estimate_text_width_px(clean, font_px) <= max_text_w:
+    if estimate_text_width_px(clean, font_px, bold_factor) <= max_text_w:
         return [clean]
 
     words = clean.split(" ")
@@ -69,7 +71,7 @@ def wrap_paragraph_balanced(paragraph: str, font_px: float, max_text_w: float) -
         buf = ""
         for ch in clean:
             cand = buf + ch
-            if buf and estimate_text_width_px(cand, font_px) > max_text_w:
+            if buf and estimate_text_width_px(cand, font_px, bold_factor) > max_text_w:
                 out.append(buf)
                 buf = ch
             else:
@@ -79,15 +81,15 @@ def wrap_paragraph_balanced(paragraph: str, font_px: float, max_text_w: float) -
         return out
 
     # Compute balanced ~50/50 split when wrapping into 2 lines so both lines look centered and proportional
-    total_w = estimate_text_width_px(clean, font_px)
+    total_w = estimate_text_width_px(clean, font_px, bold_factor)
     if total_w <= max_text_w * 1.85:
         best: Optional[List[str]] = None
         best_score = float("inf")
         for i in range(1, len(words)):
             l1 = " ".join(words[:i])
             l2 = " ".join(words[i:])
-            w1 = estimate_text_width_px(l1, font_px)
-            w2 = estimate_text_width_px(l2, font_px)
+            w1 = estimate_text_width_px(l1, font_px, bold_factor)
+            w2 = estimate_text_width_px(l2, font_px, bold_factor)
             if w1 <= max_text_w and w2 <= max_text_w:
                 score = abs(w1 - w2) + (max_text_w * 0.04 if w1 > w2 * 1.12 else 0.0)
                 if score < best_score:
@@ -103,10 +105,9 @@ def wrap_paragraph_balanced(paragraph: str, font_px: float, max_text_w: float) -
     cur_words: List[str] = []
     for word in words:
         cand = " ".join(cur_words + [word])
-        if cur_words and estimate_text_width_px(cand, font_px) > (max_text_w if len(lines) + 1 >= est_lines else target_w):
+        if cur_words and estimate_text_width_px(cand, font_px, bold_factor) > (max_text_w if len(lines) + 1 >= est_lines else target_w):
             # Only wrap early at target_w if remaining words fit on remaining lines within max_text_w
-            if estimate_text_width_px(cand, font_px) <= max_text_w:
-                remaining_after = " ".join(words[words.index(word) :]) if word in words else word
+            if estimate_text_width_px(cand, font_px, bold_factor) <= max_text_w:
                 if len(words) - len(cur_words) >= 2:
                     lines.append(" ".join(cur_words))
                     cur_words = [word]
@@ -121,13 +122,13 @@ def wrap_paragraph_balanced(paragraph: str, font_px: float, max_text_w: float) -
     # Double-check no line slightly exceeds max_text_w; greedy fallback if needed
     checked: List[str] = []
     for ln in lines:
-        if estimate_text_width_px(ln, font_px) <= max_text_w or " " not in ln:
+        if estimate_text_width_px(ln, font_px, bold_factor) <= max_text_w or " " not in ln:
             checked.append(ln)
             continue
         sub_buf: List[str] = []
         for w in ln.split(" "):
             cand = " ".join(sub_buf + [w])
-            if sub_buf and estimate_text_width_px(cand, font_px) > max_text_w:
+            if sub_buf and estimate_text_width_px(cand, font_px, bold_factor) > max_text_w:
                 checked.append(" ".join(sub_buf))
                 sub_buf = [w]
             else:
@@ -137,15 +138,149 @@ def wrap_paragraph_balanced(paragraph: str, font_px: float, max_text_w: float) -
     return checked
 
 
-def wrap_block(text: str, font_px: float, max_text_w: float) -> List[str]:
+def wrap_block(text: str, font_px: float, max_text_w: float, bold_factor: float = 1.0) -> List[str]:
     raw_lines = [ln.strip() for ln in (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n") if ln.strip()]
     out: List[str] = []
     for rl in raw_lines:
-        if estimate_text_width_px(rl, font_px) <= max_text_w:
+        if estimate_text_width_px(rl, font_px, bold_factor) <= max_text_w:
             out.append(rl)
         else:
-            out.extend(wrap_paragraph_balanced(rl, font_px, max_text_w))
+            out.extend(wrap_paragraph_balanced(rl, font_px, max_text_w, bold_factor=bold_factor))
     return out
+
+
+def sanitize_ocr_bbox_for_cue(
+    bbox: Optional[Dict[str, float]],
+    cue_text: str = "",
+    fallback_bbox: Optional[Dict[str, float]] = None,
+) -> Optional[Dict[str, float]]:
+    """Reject corrupt oversized OCR union boxes on sparse cues while preserving tall multi-line credits."""
+    if not isinstance(bbox, dict) or not {"x", "y", "w", "h"}.issubset(bbox.keys()):
+        return fallback_bbox
+    try:
+        w = float(bbox["w"])
+        h = float(bbox["h"])
+    except (TypeError, ValueError):
+        return fallback_bbox
+    if w < 0.02 or h < 0.01:
+        return fallback_bbox
+    line_cnt = max(1, len([ln for ln in (cue_text or "").splitlines() if ln.strip()]))
+    max_plausible_h = (
+        0.28 if line_cnt == 1 else (0.36 if line_cnt == 2 else (0.45 if line_cnt == 3 else min(0.92, line_cnt * 0.15)))
+    )
+    if h > max_plausible_h:
+        return fallback_bbox
+    return bbox
+
+
+def _median_num(vals: List[float]) -> float:
+    s = sorted(vals)
+    m = len(s) // 2
+    return s[m] if len(s) % 2 == 1 else (s[m - 1] + s[m]) / 2.0
+
+
+def _extract_seg_bbox_dict(seg: Any) -> Optional[Dict[str, float]]:
+    import json as _json
+
+    val = getattr(seg, "bbox", None)
+    if isinstance(val, dict):
+        return val
+    raw_j = getattr(seg, "bbox_json", None)
+    if isinstance(raw_j, str) and raw_j.strip():
+        try:
+            parsed = _json.loads(raw_j)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            return None
+    return None
+
+
+def infer_neighbor_ocr_fallbacks(segments: List[Any]) -> Dict[int, Dict[str, float]]:
+    """
+    Infer tight subtitle fallback bboxes from nearby clean cues on the same region
+    when a cue is missing bbox or had an oversized corrupt OCR union box rejected.
+    """
+    if not segments:
+        return {}
+
+    clean_by_region: Dict[str, List[Dict[str, Any]]] = {}
+    all_clean: List[Dict[str, Any]] = []
+
+    for idx, seg in enumerate(segments):
+        orig = (getattr(seg, "original_text", "") or "").strip()
+        trans = (getattr(seg, "translated_text", "") or "").strip()
+        clean = sanitize_ocr_bbox_for_cue(_extract_seg_bbox_dict(seg), orig or trans, None)
+        if not clean:
+            continue
+        w = float(clean.get("w", 0.0))
+        h = float(clean.get("h", 0.0))
+        if h > 0.18 or (w * h) > 0.14:
+            continue
+        lines = [ln.strip() for ln in (orig or trans).splitlines() if ln.strip()]
+        ref = {
+            "idx": idx,
+            "x": float(clean["x"]),
+            "y": float(clean["y"]),
+            "w": w,
+            "h": h,
+            "max_line_len": max((len(ln) for ln in lines), default=0),
+            "line_cnt": max(1, len(lines)),
+        }
+        reg = str(getattr(seg, "region_id", None) or "bottom")
+        all_clean.append(ref)
+        clean_by_region.setdefault(reg, []).append(ref)
+
+    if not all_clean:
+        return {}
+
+    fallbacks: Dict[int, Dict[str, float]] = {}
+    for idx, seg in enumerate(segments):
+        orig = (getattr(seg, "original_text", "") or "").strip()
+        trans = (getattr(seg, "translated_text", "") or "").strip()
+        if sanitize_ocr_bbox_for_cue(_extract_seg_bbox_dict(seg), orig or trans, None) is not None:
+            continue
+
+        reg = str(getattr(seg, "region_id", None) or "bottom")
+        pool = clean_by_region.get(reg) or all_clean
+        nearest = sorted(pool, key=lambda n: abs(int(n["idx"]) - idx))[:8]
+        if not nearest:
+            continue
+
+        y_med = _median_num([float(n["y"]) for n in nearest])
+        h_med = _median_num([float(n["h"]) for n in nearest])
+        cx_med = _median_num([float(n["x"]) + float(n["w"]) / 2.0 for n in nearest])
+        widths = [float(n["w"]) for n in nearest]
+        char_ratios = [
+            float(n["w"]) / int(n["max_line_len"])
+            for n in nearest
+            if int(n["max_line_len"]) >= 2
+        ]
+
+        cur_lines = [ln.strip() for ln in (orig or trans).splitlines() if ln.strip()]
+        max_line_cur = max((len(ln) for ln in cur_lines), default=0)
+        if char_ratios and max_line_cur >= 2:
+            w_est = max(min(widths) * 0.9, _median_num(char_ratios) * max_line_cur)
+        else:
+            w_est = _median_num(widths)
+        w_est = max(0.16, min(0.86, w_est))
+
+        nb_line_med = _median_num([float(n["line_cnt"]) for n in nearest])
+        h_est = h_med
+        if len(cur_lines) > nb_line_med:
+            max_fb_h = 0.85 if len(cur_lines) >= 4 else 0.32
+            h_est = min(max_fb_h, h_med * (len(cur_lines) / max(1.0, nb_line_med)))
+
+        x_est = max(0.02, min(0.98 - w_est, cx_med - w_est / 2.0))
+        y_est = max(0.02, min(0.98 - h_est, y_med))
+        fallbacks[idx] = {
+            "x": round(x_est, 4),
+            "y": round(y_est, 4),
+            "w": round(w_est, 4),
+            "h": round(h_est, 4),
+        }
+
+    return fallbacks
 
 
 def compute_adaptive_mask_layout(
@@ -214,42 +349,111 @@ def compute_adaptive_mask_layout(
     max_inner_w = max(60.0, max_box_w - pad_x * 2)
     max_inner_h = max(24.0, max_box_h - pad_y * 2)
 
-    nat_p = len([ln for ln in (primary_text or "").splitlines() if ln.strip()])
-    nat_s = len([ln for ln in (secondary_text or "").splitlines() if ln.strip()])
+    raw_p = [ln.strip() for ln in (primary_text or "").splitlines() if ln.strip()]
+    raw_s = [ln.strip() for ln in (secondary_text or "").splitlines() if ln.strip()]
+    nat_p = len(raw_p)
+    nat_s = len(raw_s)
     nat_total = max(1, nat_p + nat_s)
+    total_chars = sum(len(s) for s in raw_p) + sum(len(s) for s in raw_s)
+
+    bold_factor = 1.07 if bool(style_config.get("bold", False)) else 1.0
+    bg_enabled = bool(style_config.get("background_enabled", False)) or int(style_config.get("border_style", 1) or 1) == 3
+    pad_for_text = pad_x * 2 if (mask_enabled or bg_enabled) else 8.0
+    abs_max_box_w = max(120.0, min(play_res_x - 8.0, play_res_x * 0.96))
+    abs_max_inner_w = max(60.0, abs_max_box_w - pad_for_text)
 
     balanced_wrap_w = min(max_inner_w, play_res_x * (max_width_pct / 100.0))
-    eff_wrap_w = min(max_inner_w, balanced_wrap_w * 1.06) if mask_enabled else balanced_wrap_w
+    init_wrap_w = min(max_inner_w, balanced_wrap_w * 1.06) if mask_enabled else balanced_wrap_w
 
+    first_p = wrap_block(primary_text, base_font_px, init_wrap_w, bold_factor=bold_factor)
+    first_s = wrap_block(secondary_text, max(8.0, base_font_px * 0.82), init_wrap_w, bold_factor=bold_factor) if secondary_text else []
+    first_total_lines = len(first_p) + len(first_s)
+
+    if nat_total <= 2:
+        tier_height_frac = 0.26
+    elif nat_total == 3:
+        tier_height_frac = 0.32
+    elif nat_total == 4:
+        tier_height_frac = 0.35
+    elif nat_total <= 6:
+        tier_height_frac = 0.38
+    else:
+        tier_height_frac = 0.42
+
+    effective_max_h = max_inner_h if mask_enabled else min(max_inner_h, play_res_y * tier_height_frac)
+    first_h = len(first_p) * (base_font_px * line_spacing) + len(first_s) * (max(8.0, base_font_px * 0.82) * line_spacing)
+    expanded_horizontally = False
+    eff_wrap_w = init_wrap_w
+    if not (mask_enabled and not auto_size) and (
+        first_total_lines > nat_total or nat_total >= 3 or first_h > effective_max_h
+    ):
+        eff_wrap_w = max(init_wrap_w, abs_max_inner_w)
+        expanded_horizontally = eff_wrap_w > init_wrap_w + 4.0
+
+    long_thresh_p = eff_wrap_w / 0.76
+    long_thresh_s = eff_wrap_w / (0.76 * 0.82)
+    long_lines_count = (
+        sum(1 for ln in raw_p if estimate_text_width_px(ln, base_font_px, bold_factor) > long_thresh_p)
+        + sum(1 for ln in raw_s if estimate_text_width_px(ln, base_font_px * 0.82, bold_factor) > long_thresh_s)
+    )
+
+    if nat_total <= 1:
+        tier_min_scale = 0.58 if total_chars > 130 else 0.76
+    elif nat_total == 2:
+        tier_min_scale = 0.56 if total_chars > 160 else 0.72
+    elif nat_total == 3:
+        tier_min_scale = 0.56 if total_chars > 220 else 0.68
+    elif nat_total == 4:
+        tier_min_scale = 0.52
+    elif nat_total <= 6:
+        tier_min_scale = 0.44
+    else:
+        tier_min_scale = 0.36
+
+    min_auto_font_px = (
+        min_font_px
+        if mask_enabled
+        else max(8.5 * scale_y, min(base_font_px, base_font_px * tier_min_scale))
+    )
+    if nat_total >= 3:
+        base_line_cap = nat_total
+    elif secondary_text and nat_p <= 1 and nat_s <= 1:
+        base_line_cap = 3
+    else:
+        base_line_cap = max(nat_total, 2)
+    target_line_cap = base_line_cap if mask_enabled else (base_line_cap + long_lines_count)
+
+    allow_auto_shrink = auto_layout if mask_enabled else (not bool(style_config.get("manual_font_size", False)))
     cur_font = base_font_px
     p_lines: List[str] = []
     s_lines: List[str] = []
     while True:
         sec_font = max(8.0, cur_font * 0.82)
-        p_lines = wrap_block(primary_text, cur_font, eff_wrap_w)
-        s_lines = wrap_block(secondary_text, sec_font, eff_wrap_w) if secondary_text else []
+        p_lines = wrap_block(primary_text, cur_font, eff_wrap_w, bold_factor=bold_factor)
+        s_lines = wrap_block(secondary_text, sec_font, eff_wrap_w, bold_factor=bold_factor) if secondary_text else []
         total_lines = len(p_lines) + len(s_lines)
         total_text_h = len(p_lines) * (cur_font * line_spacing) + len(s_lines) * (sec_font * line_spacing)
-        target_line_cap = max(nat_total, 4 if (primary_text and secondary_text) else 2)
-        if (not mask_enabled) or (not auto_layout):
+        if not allow_auto_shrink:
             break
-        if (total_lines <= target_line_cap and total_text_h <= max_inner_h) or cur_font <= min_font_px + 0.25:
+        if (total_lines <= target_line_cap and total_text_h <= effective_max_h) or cur_font <= min_auto_font_px + 0.25:
             break
-        cur_font = max(min_font_px, cur_font - max(1.0, base_font_px * 0.06))
+        cur_font = max(min_auto_font_px, cur_font - max(0.9, base_font_px * 0.06))
 
     sec_font = max(8.0, cur_font * 0.82)
-    p_widths = [estimate_text_width_px(ln, cur_font) for ln in p_lines]
-    s_widths = [estimate_text_width_px(ln, sec_font) for ln in s_lines]
+    p_widths = [estimate_text_width_px(ln, cur_font, bold_factor) for ln in p_lines]
+    s_widths = [estimate_text_width_px(ln, sec_font, bold_factor) for ln in s_lines]
     measured_text_w = max(p_widths + s_widths, default=0.0)
     measured_text_h = len(p_lines) * (cur_font * line_spacing) + len(s_lines) * (sec_font * line_spacing)
+    clamped_max_box_w_eff = max(max_box_w, abs_max_box_w) if expanded_horizontally else max_box_w
 
     ocr_x1 = ocr_y1 = ocr_x2 = ocr_y2 = None
     ocr_w = ocr_h = 0.0
-    if bool(style_config.get("mask_enabled", False)) and isinstance(ocr_bbox, dict) and {"x", "y", "w", "h"}.issubset(ocr_bbox.keys()):
-        ox = max(0.0, min(1.0, float(ocr_bbox["x"])))
-        oy = max(0.0, min(1.0, float(ocr_bbox["y"])))
-        ow = max(0.02, min(1.0, float(ocr_bbox["w"])))
-        oh = max(0.02, min(1.0, float(ocr_bbox["h"])))
+    clean_ocr_bbox = sanitize_ocr_bbox_for_cue(ocr_bbox, primary_text or secondary_text)
+    if bool(style_config.get("mask_enabled", False)) and isinstance(clean_ocr_bbox, dict):
+        ox = max(0.0, min(1.0, float(clean_ocr_bbox["x"])))
+        oy = max(0.0, min(1.0, float(clean_ocr_bbox["y"])))
+        ow = max(0.02, min(1.0, float(clean_ocr_bbox["w"])))
+        oh = max(0.02, min(1.0, float(clean_ocr_bbox["h"])))
         ocr_x1 = ox * play_res_x
         ocr_y1 = oy * play_res_y
         ocr_x2 = min(float(play_res_x), (ox + ow) * play_res_x)
@@ -259,9 +463,9 @@ def compute_adaptive_mask_layout(
 
     text_slack = max(8.0, cur_font * 0.45) if measured_text_w > 0 else 0.0
     if not auto_size and fixed_w_pct is not None:
-        box_w = max_box_w
+        box_w = clamped_max_box_w_eff
     else:
-        box_w = min(max_box_w, max(measured_text_w + pad_x * 2 + text_slack, ocr_w + pad_x))
+        box_w = min(clamped_max_box_w_eff, max(measured_text_w + pad_x * 2 + text_slack, ocr_w + pad_x))
     if not auto_size and fixed_h_px is not None:
         box_h = max(max_box_h, measured_text_h + pad_y * 2)
     else:
@@ -377,6 +581,8 @@ def compute_adaptive_mask_layout(
         ass_alignment=ass_align,
         radius_px=radius_px,
         mask_color_ass=str(style_config.get("back_color") or "&H33000000"),
+        max_box_w=int(round(min(float(play_res_x - 8), max(clamped_max_box_w_eff, eff_wrap_w + pad_for_text + max(12.0, cur_font * 0.7))))),
+        expanded_horizontally=expanded_horizontally,
     )
 
 

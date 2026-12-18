@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -58,10 +59,12 @@ def measure_audio_info(audio_path: Path) -> Dict[str, Any]:
     }
 
 
-def _build_tempo_filter(rate: float) -> str:
-    """Build chained atempo filters (each step strictly in [0.5, 2.0]) or rubberband."""
+def _build_tempo_filter(rate: float, pitch_semitones: float = 0.0) -> str:
+    """Build formant-preserving rubberband filter for speaking tempo & emotional pitch inflection."""
     r = max(0.5, min(2.0, float(rate)))
-    return f"rubberband=tempo={r:.4f}:pitch=1.0"
+    semi = max(-2.0, min(2.0, float(pitch_semitones or 0.0)))
+    pitch_scale = 2.0 ** (semi / 12.0)
+    return f"rubberband=tempo={r:.4f}:pitch={pitch_scale:.5f}:formant=preserved:pitchq=quality"
 
 
 def _build_atempo_fallback(rate: float) -> str:
@@ -77,15 +80,21 @@ def _build_atempo_fallback(rate: float) -> str:
     return ",".join(parts)
 
 
-def time_stretch_wav(src_wav: Path, dst_wav: Path, rate: float) -> Path:
-    """Apply pitch-preserving time stretch via FFmpeg rubberband (fallback atempo), never clipping words."""
+def time_stretch_wav(
+    src_wav: Path,
+    dst_wav: Path,
+    rate: float,
+    *,
+    pitch_semitones: float = 0.0,
+) -> Path:
+    """Apply formant-preserving time stretch & pitch inflection via FFmpeg rubberband (fallback atempo)."""
     ffmpeg = _require_ffmpeg()
     dst_wav.parent.mkdir(parents=True, exist_ok=True)
-    if abs(rate - 1.0) < 0.015:
+    if abs(rate - 1.0) < 0.015 and abs(pitch_semitones) < 0.08:
         shutil.copyfile(str(src_wav), str(dst_wav))
         return dst_wav
 
-    for filter_str in (_build_tempo_filter(rate), _build_atempo_fallback(rate)):
+    for filter_str in (_build_tempo_filter(rate, pitch_semitones), _build_atempo_fallback(rate)):
         cmd = [
             ffmpeg,
             "-y",
@@ -116,6 +125,7 @@ def sync_segment_audio(
     end_ms: int,
     next_start_ms: Optional[int] = None,
     requested_rate: float = 1.0,
+    pitch_semitones: float = 0.0,
     max_auto_speed: float = 1.25,
     rate_locked: bool = False,
 ) -> Dict[str, Any]:
@@ -136,8 +146,8 @@ def sync_segment_audio(
             rate = min(float(max_auto_speed), needed)
 
     synced_wav.parent.mkdir(parents=True, exist_ok=True)
-    if abs(rate - 1.0) >= 0.015:
-        time_stretch_wav(raw_wav, synced_wav, rate)
+    if abs(rate - 1.0) >= 0.015 or abs(pitch_semitones) >= 0.08:
+        time_stretch_wav(raw_wav, synced_wav, rate, pitch_semitones=pitch_semitones)
     else:
         # Normalize cleanly to 48kHz mono PCM for mixing consistency
         ffmpeg = _require_ffmpeg()
@@ -312,39 +322,82 @@ def build_dialogue_track_wav(
             st.unlink(missing_ok=True)
 
 
+def extract_audio_for_separation(
+    source_video_path: Path,
+    output_wav: Path,
+    *,
+    selected_audio_stream: Optional[int] = None,
+) -> Path:
+    """Extract 44.1 kHz stereo PCM16 WAV from source media for UVR vocal separation."""
+    ffmpeg = _require_ffmpeg()
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+    map_stream = f"0:{int(selected_audio_stream)}" if selected_audio_stream is not None else "0:a:0"
+    tmp_out = output_wav.with_suffix(".tmp.wav")
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-i",
+        str(source_video_path),
+        "-map",
+        map_stream,
+        "-vn",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        "-c:a",
+        "pcm_s16le",
+        str(tmp_out),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, shell=False)
+    if proc.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size <= 44:
+        raise MediaProcessingError(f"Không thể trích audio nguồn để tách giọng gốc: {proc.stderr[-400:]}")
+    os.replace(str(tmp_out), str(output_wav))
+    return output_wav
+
+
 def mix_dubbing_audio(
     *,
     source_video_path: Optional[Path],
     dialogue_wav: Path,
     mixed_out_wav: Path,
     mix_settings: Dict[str, Any],
-    total_duration_ms: int,
+    total_duration_ms: int = 0,
+    instrumental_wav_path: Optional[Path] = None,
 ) -> Path:
     """
-    Mix dubbed dialogue WAV with original video audio preserving music & SFX cleanly.
-    - Supports multi-track selection via selected_audio_stream.
-    - For single mixed audio track, uses honest sidechaincompress ducking (never claims lossless vocal removal).
-    - Always applies optional alimiter anti-clipping limiter.
+    Mix dubbed dialogue WAV with original background audio (music/SFX ducked).
+    Uses AI-separated clean instrumental stem when available so original vocals are removed completely;
+    falls back cleanly to FFmpeg stereo/formant suppression if no stem exists.
     """
     ffmpeg = _require_ffmpeg()
     mixed_out_wav.parent.mkdir(parents=True, exist_ok=True)
 
     source_mode = str(mix_settings.get("source_mode") or "vocal_removed_bg")
     tts_vol = max(0.0, min(3.0, float(mix_settings.get("tts_volume", 1.0))))
-    bg_vol = max(0.0, min(2.0, float(mix_settings.get("bg_volume", 0.7))))
-    sfx_vol = max(0.0, min(2.0, float(mix_settings.get("sfx_volume", 0.7))))
+    bg_vol = max(0.0, min(2.0, float(mix_settings.get("bg_volume", 0.8))))
+    sfx_vol = max(0.0, min(2.0, float(mix_settings.get("sfx_volume", 0.8))))
     # Blend music/SFX bed control faithfully against original background bed
     effective_bg = max(0.0, min(2.0, (bg_vol + sfx_vol) * 0.5))
     ducking_enabled = bool(mix_settings.get("ducking_enabled", True))
-    ducking_db = float(mix_settings.get("ducking_db", -14.0))
+    ducking_db = float(mix_settings.get("ducking_db", -10.0))
     attack_ms = max(5, min(500, int(mix_settings.get("ducking_attack_ms", 80))))
     release_ms = max(20, min(2000, int(mix_settings.get("ducking_release_ms", 220))))
     limiter_enabled = bool(mix_settings.get("limiter_enabled", True))
     selected_stream = mix_settings.get("selected_audio_stream")
 
+    use_separated_stem = (
+        source_mode != "tts_only"
+        and instrumental_wav_path is not None
+        and instrumental_wav_path.is_file()
+        and instrumental_wav_path.stat().st_size > 44
+    )
+
     has_src_audio = False
     src_channels = 2
-    if source_video_path and source_video_path.is_file() and source_mode != "tts_only":
+    if use_separated_stem:
+        has_src_audio = True
+    elif source_video_path and source_video_path.is_file() and source_mode != "tts_only":
         try:
             src_probe = probe_media(source_video_path, verify_subtitle_content=False)
             has_src_audio = src_probe.has_audio and len(src_probe.audio_tracks) > 0
@@ -380,17 +433,22 @@ def mix_dubbing_audio(
             raise MediaProcessingError(f"Không thể xử lý audio lồng tiếng: {proc.stderr[-500:]}")
         return mixed_out_wav
 
-    map_stream = f"0:{int(selected_stream)}" if selected_stream is not None else "0:a:0"
-    ratio = max(2.0, min(16.0, abs(ducking_db) / 2.2))
+    if use_separated_stem:
+        bg_input_path = instrumental_wav_path
+        map_stream = "0:a:0"
+        vocal_filter = ""
+    else:
+        bg_input_path = source_video_path
+        map_stream = f"0:{int(selected_stream)}" if selected_stream is not None else "0:a:0"
+        vocal_filter = ""
+        if source_mode == "vocal_removed_bg":
+            if src_channels >= 2:
+                # Fallback when separated stem unavailable: suppress center-panned dialogue
+                vocal_filter = "stereotools=mlev=0.05:slev=1.0,"
+            else:
+                vocal_filter = "equalizer=f=1200:t=q:w=1.2:g=-14,"
 
-    vocal_filter = ""
-    if source_mode == "vocal_removed_bg":
-        if src_channels >= 2:
-            # Suppress center-panned original dialogue while preserving stereo music & SFX
-            vocal_filter = "stereotools=mlev=0.05:slev=1.0,"
-        else:
-            # Mono fallback: attenuate speech formants without cancelling mono bed
-            vocal_filter = "equalizer=f=1200:t=q:w=1.2:g=-14,"
+    ratio = max(2.0, min(16.0, abs(ducking_db) / 2.2))
 
     if ducking_enabled and source_mode != "separate_stem":
         filter_complex = (
@@ -416,7 +474,7 @@ def mix_dubbing_audio(
         ffmpeg,
         "-y",
         "-i",
-        str(source_video_path),
+        str(bg_input_path),
         "-i",
         str(dialogue_wav),
         "-filter_complex",

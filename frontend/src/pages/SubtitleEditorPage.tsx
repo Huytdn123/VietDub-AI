@@ -20,8 +20,6 @@ import {
   Palette,
   PanelRightClose,
   PanelRightOpen,
-  Pause,
-  Play,
   Plus,
   Redo2,
   Replace,
@@ -51,6 +49,7 @@ import {
   SubtitleStyleConfig,
   toAssStyleConfig,
 } from '../lib/subtitleStyle'
+import { buildNeighborOcrFallbackMap, computeAdaptiveMaskLayout, sanitizeOcrBboxForCue } from '../lib/adaptiveMask'
 import {
   computeTextMetrics,
   formatRelativeDate,
@@ -122,7 +121,9 @@ export function SubtitleEditorPage() {
     enabled: Boolean(activeProjectId),
     retry: false,
   })
-  const dubMixedAvailable = Boolean(dubbingInfo?.dubbing_project?.mixed_audio_available)
+  const hasAnyDubbedSeg =
+    (dubbingInfo?.counts?.completed ?? 0) > 0 || Boolean(dubbingInfo?.segments?.some((s) => s.has_audio))
+  const dubMixedAvailable = Boolean(dubbingInfo?.dubbing_project?.mixed_audio_available && hasAnyDubbedSeg)
   const dubSourceMode = dubbingInfo?.dubbing_project?.mix_settings?.source_mode || 'vocal_removed_bg'
   const [dubDemoActive, setDubDemoActive] = useState(false)
   const [dubAudioBust, setDubAudioBust] = useState(0)
@@ -141,7 +142,7 @@ export function SubtitleEditorPage() {
   })
 
   const maxLinesLimit = Number(appSettings?.subtitle_max_lines ?? 2)
-  const maxCharsLimit = Number(appSettings?.subtitle_max_chars_per_line ?? 40)
+  const maxCharsLimit = Number(appSettings?.subtitle_max_chars_per_line ?? 54)
   const targetCpsMax = Number(appSettings?.subtitle_target_cps_max ?? 20)
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
@@ -177,6 +178,7 @@ export function SubtitleEditorPage() {
   }, [videoExpanded])
 
   const [segments, setSegments] = useState<SubtitleSegment[]>([])
+  const autoExtendedCpsKeyRef = useRef<string>('')
   const [selectedId, setSelectedId] = useState<string>('')
   const [saveState, setSaveState] = useState<'saved' | 'saving' | 'dirty'>('saved')
   const [styleSaveStatus, setStyleSaveStatus] = useState<'saved' | 'saving' | 'error'>('saved')
@@ -286,6 +288,10 @@ export function SubtitleEditorPage() {
     () => getTightOcrRoiFallback(activeProject?.media),
     [activeProject?.media]
   )
+  const neighborFallbackMap = useMemo(
+    () => buildNeighborOcrFallbackMap(segments),
+    [segments]
+  )
 
   // Load persisted project/track subtitle style cleanly
   useEffect(() => {
@@ -334,7 +340,7 @@ export function SubtitleEditorPage() {
     return segments.find((s) => currentTime >= s.start_seconds - 0.025 && currentTime <= s.end_seconds) || null
   }, [segments, currentTime])
 
-  const scrollSegmentIntoView = useCallback((segId: string) => {
+  const scrollSegmentIntoView = useCallback((segId: string, behavior: ScrollBehavior = 'smooth') => {
     const container = listContainerRef.current
     const card = segmentCardRefs.current[segId]
     if (!container || !card) return
@@ -342,8 +348,24 @@ export function SubtitleEditorPage() {
     const cardRect = card.getBoundingClientRect()
     const relTop = cardRect.top - containerRect.top + container.scrollTop
     const targetScrollTop = Math.max(0, relTop - container.clientHeight / 2 + card.clientHeight / 2)
-    container.scrollTo({ top: targetScrollTop, behavior: 'smooth' })
+    container.scrollTo({ top: targetScrollTop, behavior })
   }, [])
+
+  const prevRightPanelRef = useRef(rightPanel)
+  useEffect(() => {
+    if (prevRightPanelRef.current !== 'subtitles' && rightPanel === 'subtitles' && selectedId) {
+      let inner = 0
+      const outer = requestAnimationFrame(() => {
+        inner = requestAnimationFrame(() => scrollSegmentIntoView(selectedId, 'auto'))
+      })
+      prevRightPanelRef.current = rightPanel
+      return () => {
+        cancelAnimationFrame(outer)
+        cancelAnimationFrame(inner)
+      }
+    }
+    prevRightPanelRef.current = rightPanel
+  }, [rightPanel, selectedId, scrollSegmentIntoView])
 
   // Auto-scroll subtitle list to keep the currently playing line centered like synced lyrics
   useEffect(() => {
@@ -423,14 +445,6 @@ export function SubtitleEditorPage() {
     [preserveListScroll, seekTo, scrollSegmentIntoView]
   )
 
-  const togglePlay = useCallback(() => {
-    const vid = videoRef.current
-    if (!vid) return
-    setReplayUntilSeconds(null)
-    if (vid.paused) vid.play().catch(() => {})
-    else vid.pause()
-  }, [])
-
   // Requirement 3.2: Context Replay (±pre/post seconds around selected sentence with original audio)
   const playSelectedWithContext = useCallback(
     (seg: SubtitleSegment) => {
@@ -447,10 +461,77 @@ export function SubtitleEditorPage() {
     [contextPadSeconds]
   )
 
+  const segmentEditorStyleInfo = useMemo(() => {
+    const seg = selectedSegment
+    const rawSegBase =
+      styleScope === 'segment' && seg?.style_override
+        ? fromAssStyleConfig(seg.style_override, projectStyle)
+        : projectStyle
+
+    if (styleScope !== 'segment' || !seg) {
+      return { style: projectStyle, baseFontSize: projectStyle.fontSize, autoScaledFrom: null as number | null }
+    }
+
+    const orig = (seg.original_text || '').trim()
+    const trans = (seg.translated_text || '').trim()
+    let primaryText = ''
+    let secondaryText = ''
+    if (overlayMode === 'original') {
+      primaryText = orig || trans
+    } else if (overlayMode === 'vietnamese') {
+      primaryText = trans || orig
+    } else {
+      if (rawSegBase.bilingualOrder === 'original_first') {
+        primaryText = orig || trans
+        secondaryText = trans && trans !== orig ? trans : ''
+      } else {
+        primaryText = trans || orig
+        secondaryText = orig && orig !== primaryText ? orig : ''
+      }
+    }
+
+    if (!primaryText || rawSegBase.manualFontSize) {
+      return { style: rawSegBase, baseFontSize: rawSegBase.fontSize, autoScaledFrom: null as number | null }
+    }
+
+    const canvasW = activeProject?.media?.width || 1280
+    const canvasH = activeProject?.media?.height || 720
+    const scaleY = Math.max(0.15, canvasH / 480)
+    const layout = computeAdaptiveMaskLayout({
+      primaryText,
+      secondaryText,
+      style: rawSegBase,
+      canvasW,
+      canvasH,
+      ocrBbox: sanitizeOcrBboxForCue(
+        seg.bbox,
+        orig || trans || primaryText,
+        neighborFallbackMap.get(seg.id) ?? tightFallbackOcrBbox ?? null
+      ),
+    })
+    const effectiveFontSize = Math.max(10, Math.min(96, Math.round(layout.fontPx / (scaleY * 0.72))))
+    if (effectiveFontSize !== rawSegBase.fontSize) {
+      return {
+        style: { ...rawSegBase, fontSize: effectiveFontSize },
+        baseFontSize: rawSegBase.fontSize,
+        autoScaledFrom: rawSegBase.fontSize,
+      }
+    }
+    return { style: rawSegBase, baseFontSize: rawSegBase.fontSize, autoScaledFrom: null as number | null }
+  }, [styleScope, selectedSegment, projectStyle, overlayMode, activeProject?.media?.width, activeProject?.media?.height, tightFallbackOcrBbox, neighborFallbackMap])
+
   const handleStyleChange = useCallback(
     async (next: SubtitleStyleConfig, immediate = false) => {
       if (styleScope === 'segment' && selectedSegment) {
-        const assOverride = toAssStyleConfig(next)
+        const fontEdited = Number(next.fontSize) !== Number(segmentEditorStyleInfo.style.fontSize)
+        const normalizedNext: SubtitleStyleConfig = fontEdited
+          ? { ...next, manualFontSize: true }
+          : {
+              ...next,
+              fontSize: segmentEditorStyleInfo.baseFontSize,
+              manualFontSize: segmentEditorStyleInfo.style.manualFontSize ?? false,
+            }
+        const assOverride = toAssStyleConfig(normalizedNext)
         setSegments((prev) =>
           prev.map((s) => (s.id === selectedSegment.id ? { ...s, style_override: assOverride } : s))
         )
@@ -494,7 +575,7 @@ export function SubtitleEditorPage() {
       if (immediate) await doSaveProj()
       else styleSaveTimerRef.current = window.setTimeout(doSaveProj, 350)
     },
-    [activeProjectId, qc, styleScope, selectedSegment]
+    [activeProjectId, qc, styleScope, selectedSegment, segmentEditorStyleInfo]
   )
 
   const handleResetSegmentOverride = useCallback(async (segId: string) => {
@@ -796,6 +877,34 @@ export function SubtitleEditorPage() {
     }
   }
 
+  useEffect(() => {
+    if (!activeProjectId || segments.length === 0) return
+    const trackKey = `${activeProjectId}:${subData?.active_track?.id || 'default'}`
+    if (autoExtendedCpsKeyRef.current === trackKey) return
+    const hasHighCps = segments.some((seg) => {
+      const txt = (seg.translated_text || seg.original_text || '').trim()
+      if (!txt) return false
+      const m = computeTextMetrics(txt, seg.start_seconds, seg.end_seconds)
+      return m.cps > targetCpsMax
+    })
+    autoExtendedCpsKeyRef.current = trackKey
+    if (!hasHighCps) return
+    let cancelled = false
+    api
+      .extendCpsTiming(activeProjectId)
+      .then((res) => {
+        if (!cancelled && res.updated_count > 0) {
+          preserveListScroll(() => setSegments(res.segments))
+        }
+      })
+      .catch(() => {
+        // silent background optimization
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [activeProjectId, subData?.active_track?.id, segments, targetCpsMax])
+
   const handleDeleteAllSegments = async () => {
     if (!activeProjectId || segments.length === 0) return
     if (
@@ -1051,7 +1160,7 @@ export function SubtitleEditorPage() {
               title="Mở bảng tùy chỉnh giao diện phụ đề ở cột phải"
             >
               <Palette className="h-3.5 w-3.5" />
-              Giao diện ({projectStyle.fontName} · {projectStyle.fontSize}px)
+              Giao diện ({segmentEditorStyleInfo.style.fontName} · {segmentEditorStyleInfo.style.fontSize}px)
             </Button>
             <Button
               size="sm"
@@ -1218,49 +1327,6 @@ export function SubtitleEditorPage() {
           {/* Video Playback, Context Replay & Display Mode Controls */}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#232734] bg-[#0E1016] px-3 py-2.5 text-xs">
             <div className="flex flex-wrap items-center gap-1.5">
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={togglePlay}
-                disabled={!videoUrl}
-                title={`Phát / Tạm dừng (${shortcutConfig.bindings.play_pause})`}
-              >
-                {isPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-                {isPlaying ? 'Tạm dừng' : 'Phát'}
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={!videoUrl}
-                onClick={() => seekTo(currentTime - 5)}
-                title={`Tua lùi 5 giây (${shortcutConfig.bindings.seek_back_5s}) · Tua lùi 1s (${shortcutConfig.bindings.seek_back_1s})`}
-              >
-                -5s
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={!videoUrl}
-                onClick={() => seekTo(currentTime + 5)}
-                title={`Tua tới 5 giây (${shortcutConfig.bindings.seek_forward_5s}) · Tua tới 1s (${shortcutConfig.bindings.seek_forward_1s})`}
-              >
-                +5s
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={!videoUrl}
-                onClick={() => {
-                  const vid = videoRef.current
-                  if (!vid) return
-                  const next = Math.min(1, Math.round((vid.volume + 0.1) * 100) / 100)
-                  vid.volume = next
-                  setVolumePct(Math.round(next * 100))
-                }}
-                title={`Âm lượng: Tăng (${shortcutConfig.bindings.volume_up}) / Giảm (${shortcutConfig.bindings.volume_down})`}
-              >
-                <Volume2 className="h-3.5 w-3.5" /> {volumePct}%
-              </Button>
               {selectedSegment && (
                 <Button
                   size="sm"
@@ -1290,55 +1356,57 @@ export function SubtitleEditorPage() {
                 Câu sau <ChevronRight className="h-3.5 w-3.5" />
               </Button>
               {dubMixedAvailable && (
-                <Button
-                  size="sm"
-                  variant={dubDemoActive ? 'primary' : 'outline'}
-                  onClick={() => setDubDemoActive((v) => !v)}
-                  title="Phát bản lồng tiếng Local TTS thay cho âm thanh gốc của video"
-                >
-                  <Volume2 className="h-3.5 w-3.5" />
-                  {dubDemoActive ? 'Đang phát lồng tiếng' : 'Nghe lồng tiếng'}
-                </Button>
+                <>
+                  <Button
+                    size="sm"
+                    variant={dubDemoActive ? 'primary' : 'outline'}
+                    onClick={() => setDubDemoActive((v) => !v)}
+                    title="Phát bản lồng tiếng Local TTS thay cho âm thanh gốc của video"
+                  >
+                    <Volume2 className="h-3.5 w-3.5" />
+                    {dubDemoActive ? 'Đang phát lồng tiếng' : 'Nghe lồng tiếng'}
+                  </Button>
+                  {dubSourceMode === 'original_ducking' && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={remuxingTtsOnly}
+                      title="Bản trộn hiện đang giữ giọng gốc — bấm để tách giọng gốc, chỉ giữ nhạc nền/SFX và giọng Việt"
+                      onClick={async () => {
+                        if (!activeProjectId) return
+                        setRemuxingTtsOnly(true)
+                        try {
+                          const prevMix = dubbingInfo?.dubbing_project?.mix_settings || {}
+                          await api.updateProjectDubbingSettings(activeProjectId, {
+                            mix_settings: { ...prevMix, source_mode: 'vocal_removed_bg' },
+                          })
+                          await api.mixProjectDubbing(activeProjectId)
+                          setTimeout(async () => {
+                            await qc.invalidateQueries({ queryKey: ['dubbing-project', activeProjectId] })
+                            setDubAudioBust(Date.now())
+                            setRemuxingTtsOnly(false)
+                            setSuccessNotice('Đã trộn lại: tách giọng gốc, chỉ giữ nhạc nền/SFX và giọng lồng tiếng.')
+                          }, 1800)
+                        } catch (err) {
+                          setRemuxingTtsOnly(false)
+                          setErrorNotice((err as Error).message)
+                        }
+                      }}
+                    >
+                      {remuxingTtsOnly ? 'Đang tách giọng gốc...' : 'Tách giọng gốc'}
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={!activeProjectId || segments.length === 0}
+                    onClick={() => navigate(`/dubbing/${activeProjectId}`)}
+                    title="Mở trang chỉnh Lồng tiếng Local TTS cho dự án này"
+                  >
+                    <Mic className="h-3.5 w-3.5 text-[#7BA0FF]" /> Chỉnh lồng tiếng
+                  </Button>
+                </>
               )}
-              {dubMixedAvailable && dubSourceMode === 'original_ducking' && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={remuxingTtsOnly}
-                  title="Bản trộn hiện đang giữ giọng gốc — bấm để tách giọng gốc, chỉ giữ nhạc nền/SFX và giọng Việt"
-                  onClick={async () => {
-                    if (!activeProjectId) return
-                    setRemuxingTtsOnly(true)
-                    try {
-                      const prevMix = dubbingInfo?.dubbing_project?.mix_settings || {}
-                      await api.updateProjectDubbingSettings(activeProjectId, {
-                        mix_settings: { ...prevMix, source_mode: 'vocal_removed_bg' },
-                      })
-                      await api.mixProjectDubbing(activeProjectId)
-                      setTimeout(async () => {
-                        await qc.invalidateQueries({ queryKey: ['dubbing-project', activeProjectId] })
-                        setDubAudioBust(Date.now())
-                        setRemuxingTtsOnly(false)
-                        setSuccessNotice('Đã trộn lại: tách giọng gốc, chỉ giữ nhạc nền/SFX và giọng lồng tiếng.')
-                      }, 1800)
-                    } catch (err) {
-                      setRemuxingTtsOnly(false)
-                      setErrorNotice((err as Error).message)
-                    }
-                  }}
-                >
-                  {remuxingTtsOnly ? 'Đang tách giọng gốc...' : 'Tách giọng gốc'}
-                </Button>
-              )}
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={!activeProjectId || segments.length === 0}
-                onClick={() => navigate(`/dubbing/${activeProjectId}`)}
-                title="Mở trang chỉnh Lồng tiếng Local TTS cho dự án này"
-              >
-                <Mic className="h-3.5 w-3.5 text-[#7BA0FF]" /> Chỉnh lồng tiếng
-              </Button>
               {dubMixedAvailable && activeProjectId && (
                 <audio
                   ref={dubAudioRef}
@@ -1508,11 +1576,7 @@ export function SubtitleEditorPage() {
                 </Button>
               </div>
               <SubtitleStyleEditor
-                style={
-                  styleScope === 'segment' && selectedSegment?.style_override
-                    ? fromAssStyleConfig(selectedSegment.style_override, projectStyle)
-                    : projectStyle
-                }
+                style={segmentEditorStyleInfo.style}
                 onChange={handleStyleChange}
                 onReset={handleResetStyle}
                 saveStatus={styleSaveStatus}
@@ -1520,6 +1584,7 @@ export function SubtitleEditorPage() {
                 applyScope={styleScope}
                 onChangeApplyScope={setStyleScope}
                 onResetSegmentOverride={handleResetSegmentOverride}
+                autoScaledFromFontSize={segmentEditorStyleInfo.autoScaledFrom}
               />
             </div>
           ) : (

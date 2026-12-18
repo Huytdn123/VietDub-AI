@@ -397,7 +397,7 @@ class AssStyleConfig(BaseModel):
     margin_l: int = Field(default=20, ge=0, le=300)
     margin_r: int = Field(default=20, ge=0, le=300)
     line_spacing: float = Field(default=1.25, ge=0.8, le=2.5)
-    max_width_percent: int = Field(default=78, ge=35, le=100)
+    max_width_percent: int = Field(default=92, ge=35, le=100)
     bilingual_order: Literal["translated_first", "original_first"] = "translated_first"
     pos_x: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     pos_y: Optional[float] = Field(default=None, ge=0.0, le=1.0)
@@ -409,6 +409,7 @@ class AssStyleConfig(BaseModel):
     mask_max_width_pct: int = Field(default=94, ge=40, le=100)
     mask_max_height_pct: int = Field(default=38, ge=10, le=70)
     mask_min_font_size: int = Field(default=22, ge=10, le=32)
+    manual_font_size: Optional[bool] = None
 
 
 class ExportRequest(BaseModel):
@@ -606,7 +607,7 @@ class GeneralSettingsUpdate(BaseModel):
     max_concurrent_ocr_jobs: Optional[int] = Field(default=None, ge=1, le=2)
     ocr_roi_bottom_ratio: Optional[float] = Field(default=None, ge=0.1, le=0.6)
     subtitle_max_lines: Optional[int] = Field(default=None, ge=1, le=4)
-    subtitle_max_chars_per_line: Optional[int] = Field(default=None, ge=24, le=85)
+    subtitle_max_chars_per_line: Optional[int] = Field(default=None, ge=24, le=120)
     subtitle_target_cps_min: Optional[float] = Field(default=None, ge=10.0, le=25.0)
     subtitle_target_cps_max: Optional[float] = Field(default=None, ge=14.0, le=35.0)
     subtitle_min_duration: Optional[float] = Field(default=None, ge=0.4, le=3.0)

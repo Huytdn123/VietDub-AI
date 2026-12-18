@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Eye, EyeOff, Film, Maximize, Minimize, Pause, Play, Volume2, VolumeX } from 'lucide-react'
 import { SubtitleSegment } from '../../lib/api'
-import { computeAdaptiveMaskLayout } from '../../lib/adaptiveMask'
+import { buildNeighborOcrFallbackMap, computeAdaptiveMaskLayout, sanitizeOcrBboxForCue } from '../../lib/adaptiveMask'
 import {
   DisplayContentMode,
   fromAssStyleConfig,
@@ -134,6 +134,8 @@ export const VideoSubtitlePreview: React.FC<Props> = ({
       }
     }
   }, [videoRef, replayUntilSeconds, onTimeUpdate, onPlayStateChange, onReplayWindowFinished])
+
+  const neighborBboxMap = useMemo(() => buildNeighborOcrFallbackMap(segments), [segments])
 
   // Support simultaneous independent subtitle regions at playhead
   const activeCues = useMemo(() => {
@@ -358,7 +360,11 @@ export const VideoSubtitlePreview: React.FC<Props> = ({
               style: calcStyle,
               canvasW: contentRect.w,
               canvasH: contentRect.h,
-              ocrBbox: cue.bbox ?? fallbackOcrBbox ?? null,
+              ocrBbox: sanitizeOcrBboxForCue(
+                cue.bbox,
+                orig || trans || primaryText,
+                neighborBboxMap.get(cue.id) ?? fallbackOcrBbox ?? null
+              ),
               bottomControlsPx: bottomControlsSafePx,
             })
 
@@ -375,7 +381,10 @@ export const VideoSubtitlePreview: React.FC<Props> = ({
             const showPerLineBox = !maskActive && effStyle.backgroundEnabled && effStyle.bilingualSeparateBg && layout.secondaryLines.length > 0
 
             const effMaxWidthPct = maskActive ? effStyle.maskMaxWidthPct : effStyle.maxWidthPercent
-            const maxBoxCssW = Math.round(contentRect.w * (Math.max(35, Math.min(100, effMaxWidthPct)) / 100))
+            const maxBoxCssW = Math.max(
+              layout.maxBoxWidthPx,
+              Math.round(contentRect.w * (Math.max(35, Math.min(100, effMaxWidthPct)) / 100))
+            )
 
             const boxCenterX = contentRect.x + layout.boxX + layout.boxW / 2
             const boxRightX = contentRect.x + layout.boxX + layout.boxW

@@ -96,6 +96,7 @@ class LocalTTSManager:
         self._peak_rss_mb: float = 0.0
         self._worker_cpu_pct: float = 0.0
         self._memory_warning: Optional[str] = None
+        self._auto_paused_for_ram: bool = False
         self._resource_profile: ResourceProfile = "balanced"
         self._cpu_threads: int = 4
         self._ram_pause_threshold_mb: int = 2048
@@ -270,9 +271,10 @@ class LocalTTSManager:
             self._last_error = None
         return self.get_status()
 
-    def pause(self, reason: Optional[str] = None) -> Dict[str, Any]:
+    def pause(self, reason: Optional[str] = None, *, auto_ram: bool = False) -> Dict[str, Any]:
         with self._lock:
             self._resume_event.clear()
+            self._auto_paused_for_ram = bool(auto_ram)
             if self._state not in ("STOPPED", "ERROR"):
                 self._state = "PAUSED"
             if reason:
@@ -282,6 +284,7 @@ class LocalTTSManager:
     def resume(self) -> Dict[str, Any]:
         with self._lock:
             self._memory_warning = None
+            self._auto_paused_for_ram = False
             if self._state == "PAUSED":
                 self._state = "READY" if self._is_alive_locked() else "STOPPED"
             self._resume_event.set()
@@ -358,17 +361,28 @@ class LocalTTSManager:
             self._last_error = str(data["last_error"])
 
     def _check_hardware_guards(self, *, allow_during_export: bool = False) -> None:
+        ram = get_system_ram_info()
+        avail = ram.get("available_ram_mb", 0.0)
+        with self._lock:
+            if (
+                self._state == "PAUSED"
+                and self._auto_paused_for_ram
+                and avail >= self._ram_pause_threshold_mb + 256
+            ):
+                self._memory_warning = None
+                self._auto_paused_for_ram = False
+                self._state = "READY" if self._is_alive_locked() else "STOPPED"
+                self._resume_event.set()
+
         if not self._resume_event.is_set():
             raise RuntimeError(self._memory_warning or "Local TTS Worker đang tạm dừng.")
 
-        ram = get_system_ram_info()
-        avail = ram.get("available_ram_mb", 0.0)
         if avail > 0 and avail < self._ram_pause_threshold_mb:
             msg = (
                 f"Bộ nhớ RAM khả dụng thấp ({avail:.0f} MB < ngưỡng an toàn {self._ram_pause_threshold_mb} MB) — "
                 "tạm dừng tác vụ Local TTS mới để giữ ổn định hệ thống."
             )
-            self.pause(msg)
+            self.pause(msg, auto_ram=True)
             raise RuntimeError(msg)
 
         if not allow_during_export and self._pause_during_heavy_export and self._heavy_export_active_fn:
@@ -458,6 +472,35 @@ class LocalTTSManager:
                 timeout_s=120.0,
             )
 
+    def _run_queued_worker_task(
+        self,
+        task_id: str,
+        *,
+        allow_during_export: bool,
+        runner: Callable[[], Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Enqueue a bounded CPU worker task under hardware/RAM guards and single-task semaphore."""
+        with self._lock:
+            if len(self._queue_ids) >= self.MAX_QUEUE_DEPTH:
+                raise RuntimeError(f"Hàng đợi Local TTS đầy ({self.MAX_QUEUE_DEPTH} mục) — vui lòng đợi bớt tác vụ.")
+            self._queue_ids.append(task_id)
+        try:
+            self._check_hardware_guards(allow_during_export=allow_during_export)
+            with self._synth_sem:
+                with self._lock:
+                    self._state = "BUSY"
+                try:
+                    return runner()
+                finally:
+                    with self._lock:
+                        self._state = "READY" if self._resume_event.is_set() else "PAUSED"
+        finally:
+            with self._lock:
+                try:
+                    self._queue_ids.remove(task_id)
+                except ValueError:
+                    pass
+
     def synthesize_task(
         self,
         *,
@@ -469,45 +512,73 @@ class LocalTTSManager:
         reference_audio_path: Optional[Path] = None,
         latent_path: Optional[Path] = None,
         precision: Optional[str] = None,
+        temperature: Optional[float] = None,
+        top_k: Optional[int] = None,
+        top_p: Optional[float] = None,
         allow_during_export: bool = False,
     ) -> Dict[str, Any]:
-        with self._lock:
-            if len(self._queue_ids) >= self.MAX_QUEUE_DEPTH:
-                raise RuntimeError(f"Hàng đợi Local TTS đầy ({self.MAX_QUEUE_DEPTH} mục) — vui lòng đợi bớt tác vụ.")
-            self._queue_ids.append(task_id)
-        try:
-            self._check_hardware_guards(allow_during_export=allow_during_export)
-            with self._synth_sem:
-                with self._lock:
-                    self._state = "BUSY"
-                data = self._request_with_recovery(
-                    "/synthesize",
-                    {
-                        "task_id": task_id,
-                        "engine_id": engine_id,
-                        "precision": precision or ("int8" if engine_id == "vieneu" else "fp32"),
-                        "threads": self._cpu_threads,
-                        "models_cache_dir": str(self._effective_cache_dir()),
-                        "text": text,
-                        "output_path": str(output_path),
-                        "voice_id": voice_id,
-                        "reference_audio_path": str(reference_audio_path) if reference_audio_path else None,
-                        "latent_path": str(latent_path) if latent_path else None,
-                    },
-                    timeout_s=600.0,
-                )
-                with self._lock:
-                    self._state = "READY" if self._resume_event.is_set() else "PAUSED"
-                    self._loaded_engine = data.get("engine_id") or self._loaded_engine
-                    self._loaded_precision = data.get("precision") or self._loaded_precision
-                self._refresh_worker_status_quietly()
-                return data
-        finally:
+        def _run() -> Dict[str, Any]:
+            data = self._request_with_recovery(
+                "/synthesize",
+                {
+                    "task_id": task_id,
+                    "engine_id": engine_id,
+                    "precision": precision or ("int8" if engine_id == "vieneu" else "fp32"),
+                    "threads": self._cpu_threads,
+                    "models_cache_dir": str(self._effective_cache_dir()),
+                    "text": text,
+                    "output_path": str(output_path),
+                    "voice_id": voice_id,
+                    "reference_audio_path": str(reference_audio_path) if reference_audio_path else None,
+                    "latent_path": str(latent_path) if latent_path else None,
+                    **(
+                        {
+                            "temperature": temperature,
+                            "top_k": top_k,
+                            "top_p": top_p,
+                        }
+                        if temperature is not None or top_k is not None or top_p is not None
+                        else {}
+                    ),
+                },
+                timeout_s=600.0,
+            )
             with self._lock:
-                try:
-                    self._queue_ids.remove(task_id)
-                except ValueError:
-                    pass
+                self._loaded_engine = data.get("engine_id") or self._loaded_engine
+                self._loaded_precision = data.get("precision") or self._loaded_precision
+            self._refresh_worker_status_quietly()
+            return data
+
+        return self._run_queued_worker_task(task_id, allow_during_export=allow_during_export, runner=_run)
+
+    def separate_audio_stems(
+        self,
+        *,
+        task_id: str,
+        input_wav_path: Path,
+        instrumental_out_path: Path,
+        vocals_out_path: Path,
+        allow_during_export: bool = False,
+    ) -> Dict[str, Any]:
+        def _run() -> Dict[str, Any]:
+            with self._lock:
+                self._loaded_engine = None
+            data = self._request_with_recovery(
+                "/separate_stems",
+                {
+                    "task_id": task_id,
+                    "input_wav_path": str(input_wav_path),
+                    "instrumental_out_path": str(instrumental_out_path),
+                    "vocals_out_path": str(vocals_out_path),
+                    "threads": self._cpu_threads,
+                    "models_cache_dir": str(self._effective_cache_dir()),
+                },
+                timeout_s=900.0,
+            )
+            self._refresh_worker_status_quietly()
+            return data
+
+        return self._run_queued_worker_task(task_id, allow_during_export=allow_during_export, runner=_run)
 
     def _refresh_worker_status_quietly(self) -> None:
         with self._lock:
@@ -538,6 +609,16 @@ class LocalTTSManager:
                 self._last_error = f"Worker process đã dừng bất ngờ (exit code {self._proc.returncode})."
                 self._cleanup_process_locked()
                 alive = False
+
+            if (
+                self._state == "PAUSED"
+                and self._auto_paused_for_ram
+                and ram["available_ram_mb"] >= self._ram_pause_threshold_mb + 256
+            ):
+                self._memory_warning = None
+                self._auto_paused_for_ram = False
+                self._state = "READY" if alive else "STOPPED"
+                self._resume_event.set()
 
             low_ram_warning = None
             if ram["available_ram_mb"] > 0 and ram["available_ram_mb"] < self._ram_pause_threshold_mb:

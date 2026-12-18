@@ -15,6 +15,7 @@ import gc
 import hmac
 import importlib
 import json
+import math
 import os
 import sys
 import threading
@@ -94,6 +95,153 @@ def _probe_wav(path: Path) -> Dict[str, Any]:
         frames = int(wf.getnframes())
         dur = round(frames / max(1, sr), 4)
         return {"sample_rate": sr, "channels": ch, "duration_seconds": dur}
+
+
+_UVR_MODEL_REPO = "seanghay/uvr_models"
+_UVR_MODEL_FILENAME = "UVR-MDX-NET-Inst_HQ_3.onnx"
+
+
+def _resolve_uvr_model_path(models_cache_dir: str) -> Path:
+    cache_root = Path(models_cache_dir) if models_cache_dir else Path("storage/tts_models")
+    for cand_dir in (cache_root / "uvr_cache", cache_root.parent / "uvr_cache"):
+        cand = cand_dir / _UVR_MODEL_FILENAME
+        if cand.is_file() and cand.stat().st_size > 10_000_000:
+            return cand
+
+    uvr_dir = cache_root / "uvr_cache"
+    uvr_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["HF_HOME"] = str(cache_root)
+    hf_hub_download = importlib.import_module("huggingface_hub").hf_hub_download
+    downloaded = hf_hub_download(
+        repo_id=_UVR_MODEL_REPO,
+        filename=_UVR_MODEL_FILENAME,
+        local_dir=str(uvr_dir),
+    )
+    return Path(downloaded)
+
+
+def _uvr_separate_audio(
+    input_wav: Path,
+    instrumental_out: Path,
+    vocals_out: Path,
+    *,
+    models_cache_dir: str,
+    threads: int = 4,
+    cancel_event: Optional[threading.Event] = None,
+) -> Dict[str, Any]:
+    """Torch-free CPU MDX-NET stem separation via ONNX Runtime (strictly offline if cached)."""
+    np = importlib.import_module("numpy")
+    sf = importlib.import_module("soundfile")
+    ort = importlib.import_module("onnxruntime")
+
+    audio_raw, sr = sf.read(str(input_wav), dtype="float32", always_2d=True)
+    if audio_raw.shape[1] == 1:
+        audio_raw = np.repeat(audio_raw, 2, axis=1)
+    elif audio_raw.shape[1] > 2:
+        audio_raw = audio_raw[:, :2]
+
+    audio_2ch = np.ascontiguousarray(audio_raw.T, dtype=np.float32)  # (2, N)
+    orig_samples = int(audio_2ch.shape[1])
+    if orig_samples == 0:
+        raise ValueError("File audio đầu vào rỗng.")
+
+    if int(sr) != 44100:
+        scipy_signal = importlib.import_module("scipy.signal")
+        g = math.gcd(44100, int(sr))
+        audio_2ch = scipy_signal.resample_poly(audio_2ch, 44100 // g, int(sr) // g, axis=1).astype(np.float32)
+        sr = 44100
+        orig_samples = int(audio_2ch.shape[1])
+
+    model_path = _resolve_uvr_model_path(models_cache_dir)
+    n_fft = 6144
+    hop = 1024
+    dim_f = 3072
+    dim_t = 256
+    compensate = 1.035
+    chunk_size = hop * (dim_t - 1)  # 261120
+    trim = n_fft // 2  # 3072
+    gen_size = chunk_size - 2 * trim  # 254976
+    win = np.hanning(n_fft).astype(np.float32)
+    win_sq = win * win
+    seg_pad = n_fft // 2
+
+    n_chunks = max(1, (orig_samples + gen_size - 1) // gen_size)
+    target_total = trim + n_chunks * gen_size + trim
+    pad_right = max(0, target_total - (trim + orig_samples))
+    padded = np.pad(audio_2ch, ((0, 0), (trim, pad_right)), mode="constant")
+
+    sess_opts = ort.SessionOptions()
+    sess_opts.intra_op_num_threads = max(1, min(8, int(threads)))
+    sess_opts.inter_op_num_threads = 1
+    sess = ort.InferenceSession(str(model_path), sess_options=sess_opts, providers=["CPUExecutionProvider"])
+    input_name = sess.get_inputs()[0].name
+
+    try:
+        inst_parts: List[Any] = []
+        wsum_template = np.zeros(chunk_size + 2 * seg_pad, dtype=np.float32)
+        for fi in range(dim_t):
+            s = fi * hop
+            wsum_template[s : s + n_fft] += win_sq
+        valid_wsum = wsum_template > 1e-8
+
+        for ci in range(n_chunks):
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("Đã hủy tách nhạc nền & giọng gốc.")
+            offset = ci * gen_size
+            chunk = padded[:, offset : offset + chunk_size]
+            seg = np.pad(chunk, ((0, 0), (seg_pad, seg_pad)), mode="constant")
+            frames = np.lib.stride_tricks.sliding_window_view(seg, n_fft, axis=1)[:, ::hop, :]
+            spec = np.fft.rfft(frames * win, axis=-1)[:, :, :dim_f]
+            spec_t = np.transpose(spec, (0, 2, 1))
+            inp = np.concatenate([spec_t.real, spec_t.imag], axis=0)[None].astype(np.float32)
+
+            out = sess.run(None, {input_name: inp})[0][0]
+            comp = out[0:2] + 1j * out[2:4]
+            full_spec = np.zeros((2, n_fft // 2 + 1, dim_t), dtype=np.complex64)
+            full_spec[:, :dim_f, :] = comp * compensate
+            rec_frames = np.fft.irfft(np.transpose(full_spec, (0, 2, 1)), n=n_fft, axis=-1)
+
+            y = np.zeros(seg.shape, dtype=np.float32)
+            for ch in range(2):
+                for fi in range(dim_t):
+                    s = fi * hop
+                    y[ch, s : s + n_fft] += rec_frames[ch, fi] * win
+            y[:, valid_wsum] /= wsum_template[valid_wsum]
+
+            inst_chunk = y[:, seg_pad:-seg_pad]
+            inst_parts.append(inst_chunk[:, trim : chunk_size - trim])
+
+        inst_2ch = np.concatenate(inst_parts, axis=1)[:, :orig_samples]
+        voc_2ch = audio_2ch - inst_2ch
+        inst_2ch = np.clip(inst_2ch, -1.0, 1.0)
+        voc_2ch = np.clip(voc_2ch, -1.0, 1.0)
+
+        instrumental_out.parent.mkdir(parents=True, exist_ok=True)
+        vocals_out.parent.mkdir(parents=True, exist_ok=True)
+        tmp_inst = instrumental_out.with_suffix(".tmp.wav")
+        tmp_voc = vocals_out.with_suffix(".tmp.wav")
+        sf.write(str(tmp_inst), inst_2ch.T, sr, subtype="PCM_16")
+        sf.write(str(tmp_voc), voc_2ch.T, sr, subtype="PCM_16")
+        os.replace(str(tmp_inst), str(instrumental_out))
+        os.replace(str(tmp_voc), str(vocals_out))
+
+        return {
+            "ok": True,
+            "instrumental_path": str(instrumental_out),
+            "vocals_path": str(vocals_out),
+            "sample_rate": sr,
+            "channels": 2,
+            "duration_seconds": round(orig_samples / float(sr), 3),
+            "rms_instrumental": round(float(np.sqrt(np.mean(inst_2ch * inst_2ch))), 5),
+            "rms_vocals": round(float(np.sqrt(np.mean(voc_2ch * voc_2ch))), 5),
+            "model_id": "uvr-mdx-net-inst-hq-3",
+        }
+    finally:
+        try:
+            del sess
+        except Exception:
+            pass
+        gc.collect()
 
 
 class _EngineHolder:
@@ -368,6 +516,12 @@ def _build_handler(holder: _EngineHolder, auth_token: str, server_ref: Dict[str,
                 ref_audio = body.get("reference_audio_path")
                 latent_path = body.get("latent_path")
                 task_id = str(body.get("task_id") or "")
+                temp_raw = body.get("temperature")
+                top_k_raw = body.get("top_k")
+                top_p_raw = body.get("top_p")
+                temperature = max(0.45, min(1.05, float(temp_raw))) if temp_raw is not None else 0.8
+                top_k = max(10, min(60, int(top_k_raw))) if top_k_raw is not None else 25
+                top_p = max(0.75, min(0.99, float(top_p_raw))) if top_p_raw is not None else 0.95
 
                 if not text:
                     self._send_json(400, {"ok": False, "error": "Nội dung văn bản rỗng."})
@@ -409,6 +563,9 @@ def _build_handler(holder: _EngineHolder, auth_token: str, server_ref: Dict[str,
                                 text,
                                 voice=voice_arg,
                                 ref_audio=ref_arg,
+                                temperature=temperature,
+                                top_k=top_k,
+                                top_p=top_p,
                                 apply_watermark=False,
                             )
                             inst.save(wav, str(tmp_out))
@@ -429,6 +586,44 @@ def _build_handler(holder: _EngineHolder, auth_token: str, server_ref: Dict[str,
                                 "precision": holder.loaded_precision,
                             },
                         )
+                    except Exception as exc:
+                        holder.state = "ERROR"
+                        holder.active_task_id = None
+                        holder.last_error = str(exc)
+                        self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            if self.path == "/separate_stems":
+                input_wav = Path(str(body.get("input_wav_path") or ""))
+                inst_out = Path(str(body.get("instrumental_out_path") or ""))
+                voc_out = Path(str(body.get("vocals_out_path") or ""))
+                threads = int(body.get("threads") or 4)
+                cache_dir = str(body.get("models_cache_dir") or "")
+                task_id = str(body.get("task_id") or "")
+                if not input_wav.is_file():
+                    self._send_json(400, {"ok": False, "error": "Không tìm thấy file WAV nguồn để tách giọng gốc."})
+                    return
+
+                holder.cancel_event.clear()
+                with holder.lock:
+                    holder.active_task_id = task_id or None
+                    try:
+                        # Unload TTS model before loading UVR ONNX so peak RAM stays bounded on 16GB CPU laptops
+                        holder.unload_locked()
+                        holder.state = "BUSY"
+                        t0 = time.perf_counter()
+                        res = _uvr_separate_audio(
+                            input_wav,
+                            inst_out,
+                            voc_out,
+                            models_cache_dir=cache_dir,
+                            threads=threads,
+                            cancel_event=holder.cancel_event,
+                        )
+                        res["uvr_seconds"] = round(time.perf_counter() - t0, 3)
+                        holder.state = "READY"
+                        holder.active_task_id = None
+                        self._send_json(200, res)
                     except Exception as exc:
                         holder.state = "ERROR"
                         holder.active_task_id = None

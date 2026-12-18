@@ -45,7 +45,7 @@ from app.pipeline.chunker import plan_audio_chunks
 from app.pipeline.context_manager import build_translation_context
 from app.pipeline.events import job_event_bus
 from app.pipeline.merger import MergedSegment, merge_chunk_transcripts
-from app.pipeline.smart_fix import SubtitleLimits
+from app.pipeline.smart_fix import SubtitleLimits, extend_segment_timings_for_cps
 from app.pipeline.validator import validate_segments
 from app.providers.gemini_provider import normalize_issue_type
 from app.services.review_service import (
@@ -2656,6 +2656,30 @@ class JobManager:
                 progress=pct,
                 message=msg,
                 checkpoint_updates={"retranslated_segment_ids": list(done_retranslate_ids)} if retranslate else None,
+            )
+
+        with session_scope() as db:
+            tr_segs = db.scalars(
+                select(SubtitleSegment)
+                .where(SubtitleSegment.track_id == active_track_id)
+                .order_by(SubtitleSegment.segment_index)
+            ).all()
+            media_row = db.scalar(select(MediaFile).where(MediaFile.project_id == project_id))
+            media_dur = float(media_row.duration_seconds) if (media_row and media_row.duration_seconds) else None
+            app_cfg = get_app_config(db)
+            limits = SubtitleLimits.from_app_config(app_cfg)
+            extended_cnt = extend_segment_timings_for_cps(
+                list(tr_segs),
+                limits,
+                media_duration_seconds=media_dur,
+            )
+        if extended_cnt > 0:
+            add_processing_log(
+                "TRANSLATING",
+                f"Đã tự động nới thời lượng kết thúc cho {extended_cnt} câu vào khoảng trống phía sau để giảm cảnh báo CPS.",
+                "INFO",
+                project_id,
+                job_id,
             )
 
         if retranslate and updated_count > 0 and before_snapshot:

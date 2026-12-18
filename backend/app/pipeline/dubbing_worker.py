@@ -16,6 +16,7 @@ from app.config import get_settings
 from app.database import session_scope
 from app.media.dubbing_audio import (
     build_dialogue_track_wav,
+    extract_audio_for_separation,
     mix_dubbing_audio,
     sync_segment_audio,
 )
@@ -33,10 +34,17 @@ from app.providers.tts.voice_registry import resolve_project_dubbing_paths, reso
 from app.security.secrets import redact_secrets
 from app.services.dubbing_service import (
     DEFAULT_MIX_SETTINGS,
+    _voice_latent_signature,
+    compute_tts_cache_key,
     serialize_dubbing_job,
     sync_subtitles_to_dubbing,
 )
 from app.services.log_service import add_processing_log
+from app.services.prosody_service import (
+    analyze_project_prosody,
+    parse_segment_prosody,
+    prosody_cache_signature,
+)
 from app.services.settings_service import get_app_config
 
 
@@ -89,6 +97,8 @@ class DubbingJobManager:
             return ev
 
     def start_job(self, dubbing_job_id: str) -> None:
+        if local_tts_manager.get_status().get("state") == "PAUSED":
+            local_tts_manager.resume()
         with self._lock:
             if dubbing_job_id in self._running_jobs:
                 return
@@ -265,7 +275,38 @@ class DubbingJobManager:
         )
 
         if job_type == "sync":
-            self._run_mix_stage(dubbing_job_id, dp_id, project_id)
+            with session_scope() as db:
+                all_segs = list(
+                    db.scalars(select(DubbingSegment).where(DubbingSegment.dubbing_project_id == dp_id)).all()
+                )
+                ready_count = sum(
+                    1
+                    for s in all_segs
+                    if s.generation_status in {"SYNCED", "COMPLETED", "CACHED"}
+                    and (
+                        (s.synced_audio_path and Path(s.synced_audio_path).is_file())
+                        or (s.audio_asset_path and Path(s.audio_asset_path).is_file())
+                    )
+                )
+            if ready_count == 0:
+                self._update_job(
+                    dubbing_job_id,
+                    state="FAILED",
+                    completed=0,
+                    total=0,
+                    error="Chưa có câu lồng tiếng nào được tạo để hòa âm.",
+                    message="Chưa có câu lồng tiếng nào — vui lòng chạy Bước 2 tạo giọng đọc trước.",
+                    finished=True,
+                )
+                return
+            self._run_mix_stage(
+                dubbing_job_id,
+                dp_id,
+                project_id,
+                completed=ready_count,
+                total=ready_count,
+                is_mix_only=True,
+            )
             return
 
         force_regen = bool(options.get("force_regenerate", False))
@@ -309,10 +350,170 @@ class DubbingJobManager:
         )
 
         if total_items == 0:
-            self._run_mix_stage(dubbing_job_id, dp_id, project_id)
+            with session_scope() as db:
+                all_segs = list(
+                    db.scalars(select(DubbingSegment).where(DubbingSegment.dubbing_project_id == dp_id)).all()
+                )
+                ready_count = sum(
+                    1
+                    for s in all_segs
+                    if s.generation_status in {"SYNCED", "COMPLETED", "CACHED"}
+                    and (
+                        (s.synced_audio_path and Path(s.synced_audio_path).is_file())
+                        or (s.audio_asset_path and Path(s.audio_asset_path).is_file())
+                    )
+                )
+            if ready_count == 0:
+                self._update_job(
+                    dubbing_job_id,
+                    state="FAILED",
+                    completed=0,
+                    total=0,
+                    error="Chưa có câu thoại tiếng Việt hợp lệ để lồng tiếng.",
+                    message="Chưa có câu thoại tiếng Việt hợp lệ để lồng tiếng.",
+                    finished=True,
+                )
+                return
+            self._run_mix_stage(dubbing_job_id, dp_id, project_id, completed=ready_count, total=ready_count)
             return
 
         proj_paths = resolve_project_dubbing_paths(project_id)
+        settings = get_settings()
+
+        # Stage 1: Separate vocals vs instrumental/SFX cleanly via cached UVR ONNX (if source_mode != tts_only)
+        with session_scope() as db:
+            dp = db.get(DubbingProject, dp_id)
+            media = db.scalar(select(MediaFile).where(MediaFile.project_id == project_id))
+            mix_cfg = dict(DEFAULT_MIX_SETTINGS)
+            try:
+                mix_cfg.update(json.loads((dp.mix_settings_json if dp else "{}") or "{}"))
+            except Exception:
+                pass
+            src_video = Path(media.stored_path) if (media and media.stored_path and Path(media.stored_path).is_file()) else None
+            has_src_audio = bool(media and media.has_audio and src_video is not None)
+            existing_inst = Path(dp.separated_bg_path) if (dp and dp.separated_bg_path and Path(dp.separated_bg_path).is_file()) else None
+            existing_voc = Path(dp.separated_vocals_path) if (dp and dp.separated_vocals_path and Path(dp.separated_vocals_path).is_file()) else None
+            expressive_on = bool(mix_cfg.get("expressive_mode", True))
+            source_mode = str(mix_cfg.get("source_mode") or "vocal_removed_bg")
+            selected_stream = mix_cfg.get("selected_audio_stream")
+
+        stems_dir = proj_paths["stems"]
+        inst_wav = stems_dir / "instrumental.wav"
+        voc_wav = stems_dir / "vocals.wav"
+        extracted_src_wav = stems_dir / "source_44k.wav"
+
+        if has_src_audio and (source_mode == "vocal_removed_bg" or expressive_on) and (existing_inst is None or existing_voc is None):
+            if cancel_ev.is_set():
+                self._update_job(dubbing_job_id, state="CANCELLED", message="Đã hủy theo yêu cầu.", finished=True)
+                return
+            self._update_job(
+                dubbing_job_id,
+                progress=3.0,
+                message="Đang tách giọng nói gốc khỏi nhạc nền & hiệu ứng (AI UVR)...",
+            )
+            try:
+                extract_audio_for_separation(
+                    src_video,
+                    extracted_src_wav,
+                    selected_audio_stream=int(selected_stream) if selected_stream is not None else None,
+                )
+                sep_res = local_tts_manager.separate_audio_stems(
+                    task_id=f"{dubbing_job_id}:uvr",
+                    input_wav_path=extracted_src_wav,
+                    instrumental_out_path=inst_wav,
+                    vocals_out_path=voc_wav,
+                )
+                with session_scope() as db:
+                    dp = db.get(DubbingProject, dp_id)
+                    if dp and inst_wav.is_file() and voc_wav.is_file():
+                        dp.separated_bg_path = str(inst_wav)
+                        dp.separated_vocals_path = str(voc_wav)
+                        dp.separation_mode = "uvr_mdx_inst_hq3"
+                        dp.separation_quality_note = (
+                            f"Đã tách giọng gốc sạch khỏi nhạc nền & SFX bằng AI UVR ({sep_res.get('uvr_seconds', 0)}s CPU)."
+                        )
+                        existing_inst = inst_wav
+                        existing_voc = voc_wav
+            except Exception as uvr_exc:
+                with session_scope() as db:
+                    dp = db.get(DubbingProject, dp_id)
+                    if dp:
+                        dp.separation_quality_note = f"Dùng lọc giọng FFmpeg dự phòng (UVR bỏ qua: {redact_secrets(str(uvr_exc))[:140]})"
+
+        # Stage 2: Expressive Prosody & Emotion matching original vocal performance
+        if expressive_on:
+            self._update_job(
+                dubbing_job_id,
+                progress=4.5,
+                message="Đang phân tích ngữ điệu, cảm xúc & nhịp ngắt câu từ âm thanh gốc...",
+            )
+            if has_src_audio and not extracted_src_wav.is_file() and existing_voc is None and src_video is not None:
+                try:
+                    extract_audio_for_separation(
+                        src_video,
+                        extracted_src_wav,
+                        selected_audio_stream=int(selected_stream) if selected_stream is not None else None,
+                    )
+                except Exception:
+                    pass
+            with session_scope() as db:
+                dp = db.get(DubbingProject, dp_id)
+                seg_rows = [
+                    db.get(DubbingSegment, sid)
+                    for sid in todo_ids
+                ]
+                seg_inputs: List[Dict[str, Any]] = []
+                for seg in seg_rows:
+                    if not seg or not dp:
+                        continue
+                    cur_p = parse_segment_prosody(seg.prosody_json, seg.translated_text) if seg.prosody_json else None
+                    if seg.prosody_json and not force_regen:
+                        continue
+                    if cur_p and cur_p.get("custom_spoken"):
+                        continue
+                    seg_inputs.append(
+                        {
+                            "id": seg.id,
+                            "start_ms": seg.start_ms,
+                            "end_ms": seg.end_ms,
+                            "source_text": seg.source_text,
+                            "translated_text": seg.translated_text,
+                        }
+                    )
+                if seg_inputs and dp:
+                    analyzed = analyze_project_prosody(
+                        db,
+                        segments=seg_inputs,
+                        vocals_wav_path=existing_voc,
+                        source_wav_path=extracted_src_wav if extracted_src_wav.is_file() else None,
+                        temp_dir=settings.temp_dir / f"prosody_{dp_id}",
+                        use_gemini=True,
+                    )
+                    for seg in seg_rows:
+                        if not seg or seg.id not in analyzed:
+                            continue
+                        pdata = analyzed[seg.id]
+                        seg.prosody_json = json.dumps(pdata, ensure_ascii=False)
+                        p_sig = prosody_cache_signature(pdata, expressive_enabled=True)
+                        ck = compute_tts_cache_key(
+                            text=seg.translated_text,
+                            provider_id=seg.provider,
+                            model_id=seg.model_id,
+                            voice_id=seg.voice_id,
+                            language=dp.language_code,
+                            style=str(pdata.get("style") or seg.style),
+                            speed=seg.playback_rate,
+                            latent_sig=_voice_latent_signature(db, seg.voice_id),
+                            spoken_text=str(pdata.get("spoken_text") or seg.translated_text),
+                            prosody_sig=p_sig,
+                        )
+                        seg.cache_key = ck
+                        cached_candidate = proj_paths["cache"] / f"{ck}.wav"
+                        if not force_regen and cached_candidate.is_file() and cached_candidate.stat().st_size > 44:
+                            seg.audio_asset_path = str(cached_candidate)
+
+        extracted_src_wav.unlink(missing_ok=True)
+
         completed_count = 0
         failed_count = 0
         halted_speakers: set[str] = set()
@@ -364,15 +565,28 @@ class DubbingJobManager:
 
                 seg.generation_status = "PROCESSING"
                 seg.error_message = None
-                text_to_speak = seg.translated_text
+                mix_cfg_seg = dict(DEFAULT_MIX_SETTINGS)
+                try:
+                    mix_cfg_seg.update(json.loads(dp.mix_settings_json or "{}"))
+                except Exception:
+                    pass
+                expressive_seg = bool(mix_cfg_seg.get("expressive_mode", True))
+                prosody_seg = parse_segment_prosody(seg.prosody_json, seg.translated_text) if expressive_seg else {}
+                text_to_speak = (
+                    str(prosody_seg.get("spoken_text") or seg.translated_text)
+                    if expressive_seg
+                    else seg.translated_text
+                )
                 prov_id = seg.provider
                 voice_id = seg.voice_id
-                style = seg.style
+                style = str(prosody_seg.get("style") or seg.style) if expressive_seg else seg.style
                 cache_key = seg.cache_key or f"seg_{seg.id}"
                 start_ms = seg.start_ms
                 end_ms = seg.end_ms
                 rate_locked = seg.rate_locked
                 playback_rate = seg.playback_rate
+                pitch_semitones = float(prosody_seg.get("pitch_semitones", 0.0)) if expressive_seg else 0.0
+                delivery_rate = float(prosody_seg.get("delivery_rate", 1.0)) if (expressive_seg and not rate_locked) else 1.0
                 lang = dp.language_code or "vi"
                 precision = "fp32" if ("fp32" in (seg.model_id or "")) else default_precision
 
@@ -384,12 +598,14 @@ class DubbingJobManager:
                 )
 
             pct = 5.0 + ((idx / max(1, total_items)) * 85.0)
+            emo_tag = prosody_seg.get("emotion_vi") if expressive_seg else ""
+            emo_suffix = f" · {emo_tag}" if emo_tag else ""
             self._update_job(
                 dubbing_job_id,
                 progress=pct,
                 completed=completed_count,
                 failed=failed_count,
-                message=f"Đang xử lý câu #{idx + 1}/{total_items} ({prov_id} · {voice_id})...",
+                message=f"Đang xử lý câu #{idx + 1}/{total_items} ({prov_id} · {voice_id}{emo_suffix})...",
             )
 
             cache_wav = proj_paths["cache"] / f"{cache_key}.wav"
@@ -418,6 +634,7 @@ class DubbingJobManager:
                         extra_params={
                             "task_id": f"{dubbing_job_id}:{seg_id}",
                             "latent_path": voice_exec.get("latent_path"),
+                            "prosody": prosody_seg if expressive_seg else {},
                         },
                     )
                     if res.ok and cache_wav.is_file():
@@ -463,15 +680,17 @@ class DubbingJobManager:
                     return
                 continue
 
-            # Synchronize audio to subtitle window (ffprobe + <=1.25x rubberband/atempo without word clipping)
+            # Synchronize audio to subtitle window (ffprobe + <=1.25x formant-preserved rubberband + prosody)
             try:
+                eff_req_rate = max(0.75, min(1.5, playback_rate * delivery_rate))
                 sync_meta = sync_segment_audio(
                     seg_raw_wav,
                     synced_wav,
                     start_ms=start_ms,
                     end_ms=end_ms,
                     next_start_ms=next_start_ms,
-                    requested_rate=playback_rate,
+                    requested_rate=eff_req_rate,
+                    pitch_semitones=pitch_semitones,
                     max_auto_speed=max_auto_speed,
                     rate_locked=rate_locked,
                 )
@@ -530,15 +749,21 @@ class DubbingJobManager:
         *,
         completed: int = 0,
         total: int = 0,
+        is_mix_only: bool = False,
     ) -> None:
         self._update_job(
             dubbing_job_id,
             progress=92.0,
             completed=completed,
             total=total,
-            message="Đang đồng bộ timeline và trộn audio FFmpeg (Dialogue Ducking + Limiter)...",
+            message="Đang đồng bộ timeline và hòa âm audio FFmpeg (Dialogue Ducking + Limiter)...",
         )
         mixed_path = self._mix_internal(dp_id, project_id)
+        done_msg = (
+            f"Đã hòa âm xong {completed} câu lồng tiếng với nhạc nền & hiệu ứng!"
+            if is_mix_only
+            else "Tạo giọng Local TTS và trộn audio hoàn tất!"
+        )
         self._update_job(
             dubbing_job_id,
             state="COMPLETED",
@@ -546,7 +771,7 @@ class DubbingJobManager:
             completed=completed,
             failed=0,
             total=total,
-            message="Tạo giọng Local TTS và trộn audio hoàn tất!",
+            message=done_msg,
             finished=True,
         )
         with session_scope() as db:
@@ -577,6 +802,8 @@ class DubbingJobManager:
                 mix_cfg.update(json.loads(dp.mix_settings_json or "{}"))
             except Exception:
                 pass
+            expressive_mix = bool(mix_cfg.get("expressive_mode", True))
+            inst_stem = Path(dp.separated_bg_path) if (dp.separated_bg_path and Path(dp.separated_bg_path).is_file()) else None
             src_video = Path(media.stored_path) if (media and media.stored_path and Path(media.stored_path).is_file()) else None
             total_ms = int(round((media.duration_seconds if media and media.duration_seconds > 0 else 10.0) * 1000.0))
             if segs:
@@ -604,11 +831,13 @@ class DubbingJobManager:
                             dur_ms = 500
                     prev_mix_end_ms = seg_start_ms + dur_ms
                     total_ms = max(total_ms, prev_mix_end_ms + 300)
+                    p_mix = parse_segment_prosody(s.prosody_json, s.translated_text) if expressive_mix else {}
+                    e_gain = float(p_mix.get("energy_gain", 1.0)) if expressive_mix else 1.0
                     items.append(
                         {
                             "path": str(wav_cand),
                             "start_ms": seg_start_ms,
-                            "volume": float(s.volume or 1.0),
+                            "volume": max(0.0, min(2.5, float(s.volume or 1.0) * e_gain)),
                         }
                     )
 
@@ -626,6 +855,7 @@ class DubbingJobManager:
             mixed_out_wav=mixed_wav,
             mix_settings=mix_cfg,
             total_duration_ms=total_ms,
+            instrumental_wav_path=inst_stem,
         )
         with session_scope() as db:
             dp = db.get(DubbingProject, dp_id)

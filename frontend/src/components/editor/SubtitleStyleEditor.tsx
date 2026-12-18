@@ -23,6 +23,7 @@ interface Props {
   applyScope?: 'project' | 'segment'
   onChangeApplyScope?: (scope: 'project' | 'segment') => void
   onResetSegmentOverride?: (segId: string) => void
+  autoScaledFromFontSize?: number | null
 }
 
 export const SubtitleStyleEditor: React.FC<Props> = ({
@@ -34,6 +35,7 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
   applyScope = 'project',
   onChangeApplyScope,
   onResetSegmentOverride,
+  autoScaledFromFontSize = null,
 }) => {
   const update = (patch: Partial<SubtitleStyleConfig>, markCustom = true, immediate = false) => {
     onChange(
@@ -268,7 +270,19 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
         </div>
 
         <div>
-          <Label>Cỡ chữ ({style.fontSize}px)</Label>
+          <Label className="flex flex-wrap items-center gap-1.5">
+            <span>Cỡ chữ ({style.fontSize}px)</span>
+            {applyScope === 'segment' && autoScaledFromFontSize != null && autoScaledFromFontSize !== style.fontSize && (
+              <span className="rounded bg-[#315EFB]/20 px-1.5 py-0.5 text-[10px] font-normal text-[#9BB7FF]">
+                Tự co từ {autoScaledFromFontSize}px
+              </span>
+            )}
+            {applyScope === 'segment' && style.manualFontSize && (
+              <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-normal text-amber-200">
+                Riêng câu này
+              </span>
+            )}
+          </Label>
           <div className="flex items-center gap-2">
             <input
               type="range"
@@ -731,7 +745,7 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
         </div>
 
         <div>
-          <Label>Giãn dòng ({style.lineSpacing.toFixed(2)}) &amp; Độ rộng ngắt 2 dòng ({style.maxWidthPercent}%)</Label>
+          <Label>Giãn dòng ({style.lineSpacing.toFixed(2)}) &amp; Độ rộng tối đa ({style.maxWidthPercent}%)</Label>
           <div className="grid grid-cols-2 gap-2">
             <input
               type="range"

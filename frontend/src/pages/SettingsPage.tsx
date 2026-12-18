@@ -33,7 +33,7 @@ export function SettingsPage() {
   const [maxConcurrentOcr, setMaxConcurrentOcr] = useState(1)
   const [ocrBottomRatio, setOcrBottomRatio] = useState(0.28)
   const [maxLines, setMaxLines] = useState(2)
-  const [maxCharsPerLine, setMaxCharsPerLine] = useState(42)
+  const [maxCharsPerLine, setMaxCharsPerLine] = useState(54)
   const [targetCpsMin, setTargetCpsMin] = useState(17)
   const [targetCpsMax, setTargetCpsMax] = useState(20)
   const [minDuration, setMinDuration] = useState(1.0)
@@ -45,7 +45,7 @@ export function SettingsPage() {
   const [fontName, setFontName] = useState('Arial')
   const [fontSize, setFontSize] = useState(40)
   const [bgModeDefault, setBgModeDefault] = useState<'off' | 'box' | 'mask'>('off')
-  const [maxWidthPercent, setMaxWidthPercent] = useState(78)
+  const [maxWidthPercent, setMaxWidthPercent] = useState(92)
   const [marginV, setMarginV] = useState(28)
   const [bilingualOrderDefault, setBilingualOrderDefault] = useState<'translated_first' | 'original_first'>('translated_first')
   const [ttsDefaultEngine, setTtsDefaultEngine] = useState<'vieneu'>('vieneu')
@@ -75,7 +75,7 @@ export function SettingsPage() {
     setMaxConcurrentOcr(cfg.max_concurrent_ocr_jobs ?? 1)
     setOcrBottomRatio(cfg.ocr_roi_bottom_ratio ?? 0.28)
     setMaxLines(cfg.subtitle_max_lines ?? 2)
-    setMaxCharsPerLine(cfg.subtitle_max_chars_per_line ?? 42)
+    setMaxCharsPerLine(cfg.subtitle_max_chars_per_line ?? 54)
     setTargetCpsMin(cfg.subtitle_target_cps_min ?? 17.0)
     setTargetCpsMax(cfg.subtitle_target_cps_max ?? 20.0)
     setMinDuration(cfg.subtitle_min_duration ?? 1.0)
@@ -91,7 +91,7 @@ export function SettingsPage() {
     setFontSize(cfg.ass_style?.font_size ?? 40)
     const assCfg = cfg.ass_style || {}
     setBgModeDefault(assCfg.mask_enabled ? 'mask' : assCfg.background_enabled || assCfg.border_style === 3 ? 'box' : 'off')
-    setMaxWidthPercent(assCfg.max_width_percent ?? 78)
+    setMaxWidthPercent(assCfg.max_width_percent ?? 92)
     setMarginV(assCfg.margin_v ?? 28)
     setBilingualOrderDefault(assCfg.bilingual_order === 'original_first' ? 'original_first' : 'translated_first')
     const ltts = cfg.local_tts || {}
@@ -143,7 +143,7 @@ export function SettingsPage() {
   const validateForm = (): string | null => {
     const checks: Array<[boolean, string]> = [
       [!Number.isFinite(maxLines) || maxLines < 1 || maxLines > 4, 'Số dòng tối đa mỗi phụ đề phải từ 1 đến 4.'],
-      [!Number.isFinite(maxCharsPerLine) || maxCharsPerLine < 24 || maxCharsPerLine > 70, 'Số ký tự tối đa mỗi dòng phải từ 24 đến 70.'],
+      [!Number.isFinite(maxCharsPerLine) || maxCharsPerLine < 24 || maxCharsPerLine > 100, 'Số ký tự tối đa mỗi dòng phải từ 24 đến 100.'],
       [!Number.isFinite(targetCpsMin) || targetCpsMin < 10 || targetCpsMin > 25, 'CPS mục tiêu tối thiểu phải từ 10 đến 25.'],
       [!Number.isFinite(targetCpsMax) || targetCpsMax < 14 || targetCpsMax > 35, 'CPS mục tiêu tối đa phải từ 14 đến 35.'],
       [targetCpsMin > targetCpsMax, 'CPS tối thiểu không được lớn hơn CPS tối đa.'],
@@ -309,8 +309,8 @@ export function SettingsPage() {
                 <Input type="number" min={1} max={4} value={maxLines} onChange={(e) => setMaxLines(Number(e.target.value))} />
               </div>
               <div>
-                <Label>Số ký tự tối đa mỗi dòng (38–44, mặc định: 42)</Label>
-                <Input type="number" min={24} max={70} value={maxCharsPerLine} onChange={(e) => setMaxCharsPerLine(Number(e.target.value))} />
+                <Label>Số ký tự tối đa mỗi dòng (42–60, mặc định: 54)</Label>
+                <Input type="number" min={24} max={100} value={maxCharsPerLine} onChange={(e) => setMaxCharsPerLine(Number(e.target.value))} />
               </div>
               <div>
                 <Label>CPS mục tiêu tối đa (ký tự/giây, mặc định: 20)</Label>
@@ -463,7 +463,7 @@ export function SettingsPage() {
                 </Select>
               </div>
               <div>
-                <Label>Độ rộng ngắt 2 dòng cân đối (% — mặc định: 78%)</Label>
+                <Label>Độ rộng ngang phụ đề mặc định (% — mặc định: 92%)</Label>
                 <Input
                   type="number"
                   min={35}
@@ -473,7 +473,7 @@ export function SettingsPage() {
                   onChange={(e) => setMaxWidthPercent(Number(e.target.value))}
                 />
                 <div className="mt-1 text-[11px] text-slate-500">
-                  Câu ngắn giữ 1 dòng; câu dài hơn ngưỡng này tự ngắt đều 2 dòng căn giữa.
+                  Câu ngắn giữ gọn; câu dài hoặc nhiều dòng tự mở rộng tối đa tới 96% và tự thu nhỏ cỡ chữ vừa khung hình.
                 </div>
               </div>
               <div>

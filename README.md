@@ -8,9 +8,9 @@
 
 - **Nhập video:** Upload (`MP4`, `MKV`, `MOV`, `AVI`, `WEBM`) hoặc tải URL qua `yt-dlp`.
 - **Trích xuất phụ đề:** Đọc track nhúng (`SRT/ASS/VTT`), quét **OCR offline (RapidOCR)** kèm chống lặp/giữ trọn thời lượng & Adaptive Mask, hoặc nhận diện lời thoại AI (hỗ trợ tách nhiều người nói).
-- **Dịch tự nhiên theo ngữ cảnh:** Dịch 1 lượt theo hội thoại, Glossary, phong cách, hỗ trợ dịch lại & Undo/Redo.
-- **Trình chỉnh sửa & Xuất:** Preview realtime, chỉnh vị trí/style, chọn track phụ đề, nghe thử lồng tiếng đồng bộ và xuất `SRT/VTT/ASS/MP4`.
-- **Lồng tiếng Local-Only TTS (`VieNeu-TTS v3 Turbo INT8`):** Clone giọng offline từ WAV/MP3, **AI Smart Speaker Mapping** từ Voice Library, tách giọng gốc giữ nhạc nền & SFX (`vocal_removed_bg`), xuất MP4 `-c:v copy` hoặc WAV/M4A/MP3.
+- **Dịch tự nhiên theo ngữ cảnh:** Dịch 1 lượt theo hội thoại, Glossary, phong cách, tự động hạ model tuần tự khi lỗi/quá tải (`gemini_auto_model_fallback`), hỗ trợ dịch lại & Undo/Redo.
+- **Trình chỉnh sửa & Xuất:** Preview realtime, chỉnh vị trí/style (cỡ chữ mặc định `40px`), chọn track phụ đề, nghe thử lồng tiếng đồng bộ và xuất `SRT/VTT/ASS/MP4`.
+- **Lồng tiếng Local-Only TTS (`VieNeu-TTS v3 Turbo INT8`):** Giao diện 3 bước thân thiện, mặc định **1 giọng đọc thống nhất suốt video** với **ngữ điệu & cảm xúc khớp âm thanh gốc**, tự tách giọng nói gốc khỏi nhạc nền/SFX bằng **UVR MDX-NET (ONNX CPU)**, clone giọng từ WAV/MP3 và xuất MP4 `-c:v copy` hoặc WAV/M4A/MP3.
 
 ## Yêu cầu & Khởi chạy
 

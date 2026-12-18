@@ -31,6 +31,7 @@ def resolve_project_dubbing_paths(project_id: str) -> Dict[str, Path]:
         "cache": resolve_safe_path(safe_proj_dir, "cache"),
         "exports": resolve_safe_path(safe_proj_dir, "exports"),
         "previews": resolve_safe_path(safe_proj_dir, "previews"),
+        "stems": resolve_safe_path(safe_proj_dir, "stems"),
     }
     for p in paths.values():
         p.mkdir(parents=True, exist_ok=True)

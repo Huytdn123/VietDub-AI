@@ -16,6 +16,7 @@ export interface AdaptiveMaskLayout {
   boxY: number
   boxW: number
   boxH: number
+  maxBoxWidthPx: number
   padX: number
   padY: number
   radiusPx: number
@@ -33,7 +34,7 @@ function isCjkChar(ch: string): boolean {
   )
 }
 
-export function estimateTextWidthPx(text: string, fontPx: number): number {
+export function estimateTextWidthPx(text: string, fontPx: number, boldFactor = 1.0): number {
   if (!text) return 0
   let total = 0
   for (const ch of text) {
@@ -44,13 +45,13 @@ export function estimateTextWidthPx(text: string, fontPx: number): number {
     else if (ch !== ch.toLowerCase() && ch === ch.toUpperCase()) total += fontPx * 0.65
     else total += fontPx * 0.54
   }
-  return total
+  return total * boldFactor
 }
 
-function wrapParagraphBalanced(paragraph: string, fontPx: number, maxTextW: number): string[] {
+function wrapParagraphBalanced(paragraph: string, fontPx: number, maxTextW: number, boldFactor = 1.0): string[] {
   const clean = (paragraph || '').replace(/\s+/g, ' ').trim()
   if (!clean) return []
-  if (estimateTextWidthPx(clean, fontPx) <= maxTextW) return [clean]
+  if (estimateTextWidthPx(clean, fontPx, boldFactor) <= maxTextW) return [clean]
 
   const words = clean.split(' ')
   if (words.length <= 1) {
@@ -58,7 +59,7 @@ function wrapParagraphBalanced(paragraph: string, fontPx: number, maxTextW: numb
     let buf = ''
     for (const ch of clean) {
       const cand = buf + ch
-      if (buf && estimateTextWidthPx(cand, fontPx) > maxTextW) {
+      if (buf && estimateTextWidthPx(cand, fontPx, boldFactor) > maxTextW) {
         out.push(buf)
         buf = ch
       } else {
@@ -69,15 +70,15 @@ function wrapParagraphBalanced(paragraph: string, fontPx: number, maxTextW: numb
     return out
   }
 
-  const totalW = estimateTextWidthPx(clean, fontPx)
+  const totalW = estimateTextWidthPx(clean, fontPx, boldFactor)
   if (totalW <= maxTextW * 1.85) {
     let best: string[] | null = null
     let bestScore = Number.POSITIVE_INFINITY
     for (let i = 1; i < words.length; i++) {
       const l1 = words.slice(0, i).join(' ')
       const l2 = words.slice(i).join(' ')
-      const w1 = estimateTextWidthPx(l1, fontPx)
-      const w2 = estimateTextWidthPx(l2, fontPx)
+      const w1 = estimateTextWidthPx(l1, fontPx, boldFactor)
+      const w2 = estimateTextWidthPx(l2, fontPx, boldFactor)
       if (w1 <= maxTextW && w2 <= maxTextW) {
         const score = Math.abs(w1 - w2) + (w1 > w2 * 1.12 ? maxTextW * 0.04 : 0)
         if (score < bestScore) {
@@ -99,8 +100,8 @@ function wrapParagraphBalanced(paragraph: string, fontPx: number, maxTextW: numb
     const word = words[i]
     const cand = cur.length > 0 ? `${cur.join(' ')} ${word}` : word
     const limit = lines.length + 1 >= estLines ? maxTextW : targetW
-    if (cur.length > 0 && estimateTextWidthPx(cand, fontPx) > limit) {
-      if (estimateTextWidthPx(cand, fontPx) <= maxTextW && words.length - cur.length < 2) {
+    if (cur.length > 0 && estimateTextWidthPx(cand, fontPx, boldFactor) > limit) {
+      if (estimateTextWidthPx(cand, fontPx, boldFactor) <= maxTextW && words.length - cur.length < 2) {
         cur.push(word)
         continue
       }
@@ -114,14 +115,14 @@ function wrapParagraphBalanced(paragraph: string, fontPx: number, maxTextW: numb
 
   const checked: string[] = []
   for (const ln of lines) {
-    if (estimateTextWidthPx(ln, fontPx) <= maxTextW || !ln.includes(' ')) {
+    if (estimateTextWidthPx(ln, fontPx, boldFactor) <= maxTextW || !ln.includes(' ')) {
       checked.push(ln)
       continue
     }
     let sub: string[] = []
     for (const w of ln.split(' ')) {
       const cand = sub.length > 0 ? `${sub.join(' ')} ${w}` : w
-      if (sub.length > 0 && estimateTextWidthPx(cand, fontPx) > maxTextW) {
+      if (sub.length > 0 && estimateTextWidthPx(cand, fontPx, boldFactor) > maxTextW) {
         checked.push(sub.join(' '))
         sub = [w]
       } else {
@@ -133,7 +134,7 @@ function wrapParagraphBalanced(paragraph: string, fontPx: number, maxTextW: numb
   return checked
 }
 
-function wrapBlock(text: string, fontPx: number, maxTextW: number): string[] {
+function wrapBlock(text: string, fontPx: number, maxTextW: number, boldFactor = 1.0): string[] {
   const rawLines = (text || '')
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
@@ -142,9 +143,133 @@ function wrapBlock(text: string, fontPx: number, maxTextW: number): string[] {
     .filter(Boolean)
   const out: string[] = []
   for (const rl of rawLines) {
-    if (estimateTextWidthPx(rl, fontPx) <= maxTextW) out.push(rl)
-    else out.push(...wrapParagraphBalanced(rl, fontPx, maxTextW))
+    if (estimateTextWidthPx(rl, fontPx, boldFactor) <= maxTextW) out.push(rl)
+    else out.push(...wrapParagraphBalanced(rl, fontPx, maxTextW, boldFactor))
   }
+  return out
+}
+
+export function sanitizeOcrBboxForCue(
+  bbox: OcrBBox | null | undefined,
+  cueText = '',
+  fallbackBbox: OcrBBox | null = null
+): OcrBBox | null {
+  if (!bbox || typeof bbox.w !== 'number' || typeof bbox.h !== 'number') return fallbackBbox
+  if (bbox.w < 0.02 || bbox.h < 0.01) return fallbackBbox
+  const lineCnt = Math.max(1, cueText.split(/\r?\n/).filter((ln) => ln.trim().length > 0).length)
+  const maxPlausibleH =
+    lineCnt === 1 ? 0.28 : lineCnt === 2 ? 0.36 : lineCnt === 3 ? 0.45 : Math.min(0.92, lineCnt * 0.15)
+  if (bbox.h > maxPlausibleH) {
+    return fallbackBbox
+  }
+  return bbox
+}
+
+function medianNum(vals: number[]): number {
+  const sorted = [...vals].sort((a, b) => a - b)
+  const mid = Math.floor(sorted.length / 2)
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
+}
+
+/**
+ * Infer a tight subtitle fallback bbox from nearby clean cues on the same region
+ * when a segment is missing bbox or had a corrupt oversized OCR union box rejected.
+ */
+export function buildNeighborOcrFallbackMap<
+  T extends {
+    id: string
+    region_id?: string | null
+    original_text?: string | null
+    translated_text?: string | null
+    bbox?: OcrBBox | null
+  },
+>(segments: T[]): Map<string, OcrBBox> {
+  const out = new Map<string, OcrBBox>()
+  if (!segments || segments.length === 0) return out
+
+  type CleanRef = {
+    idx: number
+    regionId: string
+    bbox: OcrBBox
+    maxLineLen: number
+    lineCnt: number
+  }
+  const allClean: CleanRef[] = []
+  const byRegion = new Map<string, CleanRef[]>()
+
+  segments.forEach((seg, idx) => {
+    const orig = (seg.original_text || '').trim()
+    const trans = (seg.translated_text || '').trim()
+    const clean = sanitizeOcrBboxForCue(seg.bbox, orig || trans, null)
+    if (!clean || clean.h > 0.18 || clean.w * clean.h > 0.14) return
+    const lines = (orig || trans)
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    const maxLineLen = lines.reduce((m, ln) => Math.max(m, ln.length), 0)
+    const reg = seg.region_id || 'bottom'
+    const ref: CleanRef = {
+      idx,
+      regionId: reg,
+      bbox: clean,
+      maxLineLen,
+      lineCnt: Math.max(1, lines.length),
+    }
+    allClean.push(ref)
+    const list = byRegion.get(reg)
+    if (list) list.push(ref)
+    else byRegion.set(reg, [ref])
+  })
+
+  if (allClean.length === 0) return out
+
+  segments.forEach((seg, idx) => {
+    const orig = (seg.original_text || '').trim()
+    const trans = (seg.translated_text || '').trim()
+    if (sanitizeOcrBboxForCue(seg.bbox, orig || trans, null)) return
+
+    const reg = seg.region_id || 'bottom'
+    const pool = byRegion.get(reg) || allClean
+    const nearest = [...pool]
+      .sort((a, b) => Math.abs(a.idx - idx) - Math.abs(b.idx - idx))
+      .slice(0, 8)
+    if (nearest.length === 0) return
+
+    const yMed = medianNum(nearest.map((n) => n.bbox.y))
+    const hMed = medianNum(nearest.map((n) => n.bbox.h))
+    const cxMed = medianNum(nearest.map((n) => n.bbox.x + n.bbox.w / 2))
+    const widths = nearest.map((n) => n.bbox.w)
+    const charRatios = nearest
+      .filter((n) => n.maxLineLen >= 2)
+      .map((n) => n.bbox.w / n.maxLineLen)
+
+    const curLines = (orig || trans)
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    const maxLineCur = curLines.reduce((m, ln) => Math.max(m, ln.length), 0)
+    let wEst =
+      charRatios.length > 0 && maxLineCur >= 2
+        ? Math.max(Math.min(...widths) * 0.9, medianNum(charRatios) * maxLineCur)
+        : medianNum(widths)
+    wEst = Math.max(0.16, Math.min(0.86, wEst))
+
+    const nbLineMed = medianNum(nearest.map((n) => n.lineCnt))
+    let hEst = hMed
+    if (curLines.length > nbLineMed) {
+      const maxFallbackH = curLines.length >= 4 ? 0.85 : 0.32
+      hEst = Math.min(maxFallbackH, hMed * (curLines.length / Math.max(1, nbLineMed)))
+    }
+    const xEst = Math.max(0.02, Math.min(0.98 - wEst, cxMed - wEst / 2))
+    const yEst = Math.max(0.02, Math.min(0.98 - hEst, yMed))
+    out.set(seg.id, {
+      x: Number(xEst.toFixed(4)),
+      y: Number(yEst.toFixed(4)),
+      w: Number(wEst.toFixed(4)),
+      h: Number(hEst.toFixed(4)),
+    })
+  })
+
   return out
 }
 
@@ -200,38 +325,119 @@ export function computeAdaptiveMaskLayout(params: {
   const maxInnerW = Math.max(48, clampedMaxBoxW - padX * 2)
   const maxInnerH = Math.max(20, clampedMaxBoxH - padY * 2)
 
-  const naturalPrimaryLines = primaryText ? primaryText.split(/\r?\n/).filter((ln) => ln.trim().length > 0).length : 0
-  const naturalSecondaryLines = secondaryText
-    ? secondaryText.split(/\r?\n/).filter((ln) => ln.trim().length > 0).length
-    : 0
+  const rawP = (primaryText || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .split('\n')
+    .map((ln) => ln.trim())
+    .filter(Boolean)
+  const rawS = (secondaryText || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .split('\n')
+    .map((ln) => ln.trim())
+    .filter(Boolean)
+  const naturalPrimaryLines = rawP.length
+  const naturalSecondaryLines = rawS.length
   const naturalTotalLines = Math.max(1, naturalPrimaryLines + naturalSecondaryLines)
+  const totalChars = rawP.reduce((acc, s) => acc + s.length, 0) + rawS.reduce((acc, s) => acc + s.length, 0)
+
+  const boldFactor = style.bold ? 1.07 : 1.0
+  const hasBoxPad = style.maskEnabled || style.backgroundEnabled
+  const textOuterPad = hasBoxPad ? padX * 2 : 8
+  const absMaxBoxW = Math.max(100, Math.min(canvasW - 8, canvasW * 0.96))
+  const absMaxInnerW = Math.max(48, absMaxBoxW - textOuterPad)
 
   const balancedWrapW = Math.min(maxInnerW, canvasW * (maxWidthPct / 100))
+  const initWrapW = style.maskEnabled ? Math.min(maxInnerW, balancedWrapW * 1.06) : balancedWrapW
+
+  const firstP = wrapBlock(primaryText, baseFontPx, initWrapW, boldFactor)
+  const firstS = secondaryText ? wrapBlock(secondaryText, Math.max(8, baseFontPx * 0.82), initWrapW, boldFactor) : []
+  const firstTotalLines = firstP.length + firstS.length
+  const tierHeightFrac =
+    naturalTotalLines <= 2
+      ? 0.26
+      : naturalTotalLines === 3
+        ? 0.32
+        : naturalTotalLines === 4
+          ? 0.35
+          : naturalTotalLines <= 6
+            ? 0.38
+            : 0.42
+  const effectiveMaxH = style.maskEnabled ? maxInnerH : Math.min(maxInnerH, canvasH * tierHeightFrac)
+  const firstH =
+    firstP.length * (baseFontPx * style.lineSpacing) +
+    firstS.length * (Math.max(8, baseFontPx * 0.82) * style.lineSpacing)
+
+  let expandedHorizontally = false
+  let effWrapW = initWrapW
+  if (!(style.maskEnabled && !style.maskAutoSize) && (firstTotalLines > naturalTotalLines || naturalTotalLines >= 3 || firstH > effectiveMaxH)) {
+    effWrapW = Math.max(initWrapW, absMaxInnerW)
+    expandedHorizontally = effWrapW > initWrapW + 4
+  }
+
+  // Genuine long prose lines (> full screen width even at 0.76x font) wrap gracefully to 2 balanced lines
+  // so 3-line subtitles aren't shrunk down to the same tiny font as 5-10 line blocks.
+  const longThreshPrimary = effWrapW / 0.76
+  const longThreshSecondary = effWrapW / (0.76 * 0.82)
+  const longLinesCount =
+    rawP.filter((ln) => estimateTextWidthPx(ln, baseFontPx, boldFactor) > longThreshPrimary).length +
+    rawS.filter((ln) => estimateTextWidthPx(ln, baseFontPx * 0.82, boldFactor) > longThreshSecondary).length
+
+  const tierMinScale =
+    naturalTotalLines <= 1
+      ? totalChars > 130
+        ? 0.58
+        : 0.76
+      : naturalTotalLines === 2
+        ? totalChars > 160
+          ? 0.56
+          : 0.72
+        : naturalTotalLines === 3
+          ? totalChars > 220
+            ? 0.56
+            : 0.68
+          : naturalTotalLines === 4
+            ? 0.52
+            : naturalTotalLines <= 6
+              ? 0.44
+              : 0.36
+  const minAutoFontPx = style.maskEnabled
+    ? minFontPx
+    : Math.max(8.5 * scaleY, Math.min(baseFontPx, baseFontPx * tierMinScale))
+  const baseLineCap =
+    naturalTotalLines >= 3
+      ? naturalTotalLines
+      : secondaryText && naturalPrimaryLines <= 1 && naturalSecondaryLines <= 1
+        ? 3
+        : Math.max(naturalTotalLines, 2)
+  const lineCap = style.maskEnabled ? baseLineCap : baseLineCap + longLinesCount
+  const allowAutoShrink = style.maskEnabled ? style.maskAutoLayout : !style.manualFontSize
 
   let curFont = baseFontPx
   let pLines: string[] = []
   let sLines: string[] = []
   while (true) {
     const secFont = Math.max(8, curFont * 0.82)
-    pLines = wrapBlock(primaryText, curFont, style.maskEnabled ? Math.min(maxInnerW, balancedWrapW * 1.06) : balancedWrapW)
-    sLines = secondaryText ? wrapBlock(secondaryText, secFont, style.maskEnabled ? Math.min(maxInnerW, balancedWrapW * 1.06) : balancedWrapW) : []
+    pLines = wrapBlock(primaryText, curFont, effWrapW, boldFactor)
+    sLines = secondaryText ? wrapBlock(secondaryText, secFont, effWrapW, boldFactor) : []
     const totalLines = pLines.length + sLines.length
     const totalTextH =
       pLines.length * (curFont * style.lineSpacing) + sLines.length * (secFont * style.lineSpacing)
-    const lineCap = Math.max(naturalTotalLines, primaryText && secondaryText ? 4 : 2)
-    if (!style.maskEnabled || !style.maskAutoLayout) break
-    if ((totalLines <= lineCap && totalTextH <= maxInnerH) || curFont <= minFontPx + 0.25) break
-    curFont = Math.max(minFontPx, curFont - Math.max(0.8, baseFontPx * 0.06))
+    if (!allowAutoShrink) break
+    if ((totalLines <= lineCap && totalTextH <= effectiveMaxH) || curFont <= minAutoFontPx + 0.25) break
+    curFont = Math.max(minAutoFontPx, curFont - Math.max(0.8, baseFontPx * 0.06))
   }
 
   const secFont = Math.max(8, curFont * 0.82)
   const measuredW = Math.max(
     0,
-    ...pLines.map((l) => estimateTextWidthPx(l, curFont)),
-    ...sLines.map((l) => estimateTextWidthPx(l, secFont))
+    ...pLines.map((l) => estimateTextWidthPx(l, curFont, boldFactor)),
+    ...sLines.map((l) => estimateTextWidthPx(l, secFont, boldFactor))
   )
   const measuredH =
     pLines.length * (curFont * style.lineSpacing) + sLines.length * (secFont * style.lineSpacing)
+  const effectiveMaxBoxW = expandedHorizontally ? Math.max(clampedMaxBoxW, absMaxBoxW) : clampedMaxBoxW
 
   let ocrX1: number | null = null
   let ocrY1: number | null = null
@@ -239,11 +445,12 @@ export function computeAdaptiveMaskLayout(params: {
   let ocrY2: number | null = null
   let ocrW = 0
   let ocrH = 0
-  if (style.maskEnabled && ocrBbox) {
-    const ox = Math.max(0, Math.min(1, ocrBbox.x))
-    const oy = Math.max(0, Math.min(1, ocrBbox.y))
-    const ow = Math.max(0.02, Math.min(1, ocrBbox.w))
-    const oh = Math.max(0.02, Math.min(1, ocrBbox.h))
+  const cleanOcrBbox = sanitizeOcrBboxForCue(ocrBbox, primaryText || secondaryText)
+  if (style.maskEnabled && cleanOcrBbox) {
+    const ox = Math.max(0, Math.min(1, cleanOcrBbox.x))
+    const oy = Math.max(0, Math.min(1, cleanOcrBbox.y))
+    const ow = Math.max(0.02, Math.min(1, cleanOcrBbox.w))
+    const oh = Math.max(0.02, Math.min(1, cleanOcrBbox.h))
     ocrX1 = ox * canvasW
     ocrY1 = oy * canvasH
     ocrX2 = Math.min(canvasW, (ox + ow) * canvasW)
@@ -255,8 +462,8 @@ export function computeAdaptiveMaskLayout(params: {
   const textSlack = measuredW > 0 ? Math.max(8, curFont * 0.45) : 0
   let boxW =
     !style.maskAutoSize && style.maskFixedWidthPct != null
-      ? clampedMaxBoxW
-      : Math.min(clampedMaxBoxW, Math.max(measuredW + padX * 2 + textSlack, ocrW + padX))
+      ? effectiveMaxBoxW
+      : Math.min(effectiveMaxBoxW, Math.max(measuredW + padX * 2 + textSlack, ocrW + padX))
   let boxH =
     !style.maskAutoSize && style.maskFixedHeightPx != null
       ? Math.max(clampedMaxBoxH, measuredH + padY * 2)
@@ -350,6 +557,7 @@ export function computeAdaptiveMaskLayout(params: {
     boxY: Math.round(boxY),
     boxW: Math.round(boxW),
     boxH: Math.round(boxH),
+    maxBoxWidthPx: Math.round(Math.min(canvasW - 8, Math.max(effectiveMaxBoxW, effWrapW + textOuterPad + Math.max(14, curFont * 0.75)))),
     padX: Math.round(padX),
     padY: Math.round(padY),
     radiusPx,

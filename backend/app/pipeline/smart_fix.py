@@ -9,7 +9,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 @dataclass
 class SubtitleLimits:
     max_lines: int = 2
-    max_chars_per_line: int = 42
+    max_chars_per_line: int = 54
     target_cps_min: float = 17.0
     target_cps_max: float = 20.0
     min_duration_seconds: float = 1.0
@@ -21,7 +21,7 @@ class SubtitleLimits:
             return cls()
         return cls(
             max_lines=int(cfg.get("subtitle_max_lines") or 2),
-            max_chars_per_line=int(cfg.get("subtitle_max_chars_per_line") or 42),
+            max_chars_per_line=int(cfg.get("subtitle_max_chars_per_line") or 54),
             target_cps_min=float(cfg.get("subtitle_target_cps_min") or 17.0),
             target_cps_max=float(cfg.get("subtitle_target_cps_max") or 20.0),
             min_duration_seconds=float(cfg.get("subtitle_min_duration") or 1.0),
@@ -185,7 +185,7 @@ def _choose_best_split_index(words: List[str], target_char_ratio: float = 0.5) -
 def auto_wrap_text(
     text: str,
     max_lines: int = 2,
-    max_chars_per_line: int = 40,
+    max_chars_per_line: int = 54,
 ) -> Tuple[str, bool]:
     """
     Wrap text into <= max_lines balanced lines <= max_chars_per_line without altering content.
@@ -468,3 +468,62 @@ def build_smart_length_proposal(
             suggested_translation=wrapped,
         )
     return None
+
+
+def extend_segment_timings_for_cps(
+    segments: List[Any],
+    limits: SubtitleLimits,
+    *,
+    min_gap_seconds: float = 0.08,
+    max_extend_seconds: float = 2.0,
+    media_duration_seconds: Optional[float] = None,
+) -> int:
+    """
+    Safely extend `end_seconds` into available trailing gap for high-CPS segments
+    without changing `start_seconds`, text, or overlapping the next segment in the same region.
+    """
+    if not segments:
+        return 0
+
+    by_region: Dict[str, List[Any]] = {}
+    for seg in segments:
+        reg = str(getattr(seg, "region_id", None) or "default")
+        by_region.setdefault(reg, []).append(seg)
+
+    updated = 0
+    for group in by_region.values():
+        group.sort(key=lambda s: (float(getattr(s, "start_seconds", 0.0)), int(getattr(s, "segment_index", 0) or 0)))
+        for idx, seg in enumerate(group):
+            start = float(getattr(seg, "start_seconds", 0.0))
+            end = float(getattr(seg, "end_seconds", start))
+            text = (getattr(seg, "translated_text", None) or getattr(seg, "original_text", None) or "").strip()
+            if not text:
+                continue
+
+            m = measure_text_metrics(text, start, end, limits)
+            if m.cps <= limits.target_cps_max:
+                continue
+
+            needed_dur = m.total_chars / max(1.0, float(limits.target_cps_max))
+            target_end = min(
+                end + max_extend_seconds,
+                start + float(limits.max_duration_seconds),
+                start + needed_dur,
+            )
+
+            if idx + 1 < len(group):
+                max_allowed_end = float(getattr(group[idx + 1], "start_seconds", end)) - min_gap_seconds
+            elif media_duration_seconds and media_duration_seconds > 0:
+                max_allowed_end = float(media_duration_seconds)
+            else:
+                max_allowed_end = end + max_extend_seconds
+
+            if media_duration_seconds and media_duration_seconds > 0:
+                max_allowed_end = min(max_allowed_end, float(media_duration_seconds))
+
+            new_end = round(min(target_end, max_allowed_end), 3)
+            if new_end > end + 0.04:
+                seg.end_seconds = new_end
+                updated += 1
+
+    return updated

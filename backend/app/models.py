@@ -396,6 +396,7 @@ class DubbingSegment(Base):
     speaker_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     voice_id: Mapped[str] = mapped_column(String(64), default="Hải Đăng", nullable=False)
     style: Mapped[str] = mapped_column(String(32), default="neutral", nullable=False)
+    prosody_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     provider: Mapped[str] = mapped_column(String(32), default="vieneu", nullable=False)
     model_id: Mapped[str] = mapped_column(String(128), default="v3-turbo-int8", nullable=False)
     cache_key: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)

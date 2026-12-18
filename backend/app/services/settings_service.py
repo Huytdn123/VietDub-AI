@@ -28,7 +28,7 @@ DEFAULT_APP_CONFIG: Dict[str, Any] = {
     "max_concurrent_ocr_jobs": 1,
     "ocr_roi_bottom_ratio": 0.28,
     "subtitle_max_lines": 2,
-    "subtitle_max_chars_per_line": 42,
+    "subtitle_max_chars_per_line": 54,
     "subtitle_target_cps_min": 17.0,
     "subtitle_target_cps_max": 20.0,
     "subtitle_min_duration": 1.0,
@@ -62,7 +62,7 @@ DEFAULT_APP_CONFIG: Dict[str, Any] = {
         "margin_l": 20,
         "margin_r": 20,
         "line_spacing": 1.25,
-        "max_width_percent": 78,
+        "max_width_percent": 92,
         "bilingual_order": "translated_first",
         "mask_enabled": False,
         "mask_auto_layout": True,
@@ -194,7 +194,7 @@ def validate_app_config(cfg: Dict[str, Any]) -> None:
     _check_num("ocr_roi_bottom_ratio", "Tỷ lệ vùng đáy quét OCR", 0.10, 0.60)
 
     _check_num("subtitle_max_lines", "Số dòng phụ đề tối đa", 1, 4)
-    _check_num("subtitle_max_chars_per_line", "Số ký tự tối đa mỗi dòng", 24, 85)
+    _check_num("subtitle_max_chars_per_line", "Số ký tự tối đa mỗi dòng", 24, 120)
 
     cps_min = _check_num("subtitle_target_cps_min", "CPS mục tiêu tối thiểu", 10.0, 25.0)
     cps_max = _check_num("subtitle_target_cps_max", "CPS mục tiêu tối đa", 14.0, 35.0)

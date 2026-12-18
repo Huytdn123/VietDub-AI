@@ -140,6 +140,8 @@ class DubbingSegmentUpdateRequest(BaseModel):
     playback_rate: Optional[float] = Field(default=None, ge=0.75, le=1.5)
     rate_locked: Optional[bool] = None
     style: Optional[str] = Field(default=None, max_length=32)
+    emotion: Optional[str] = Field(default=None, max_length=32)
+    spoken_text: Optional[str] = Field(default=None, max_length=2000)
     generation_status: Optional[Literal["PENDING", "SKIPPED"]] = None
 
 
@@ -609,14 +611,21 @@ def update_project_dubbing_settings(
 
     # Propagate default provider/voice change cleanly to uncustomized default_speaker if requested
     speakers = db.scalars(select(DubbingSpeaker).where(DubbingSpeaker.dubbing_project_id == dp.id)).all()
-    if payload.provider is not None or payload.default_voice_id is not None or payload.precision is not None:
+    if (
+        payload.provider is not None
+        or payload.default_voice_id is not None
+        or payload.precision is not None
+        or payload.default_speech_rate is not None
+        or dp.mode == "single_voice"
+    ):
         for sp in speakers:
-            if sp.speaker_key == "default_speaker" or len(speakers) == 1:
+            if dp.mode == "single_voice" or sp.speaker_key == "default_speaker" or len(speakers) == 1:
                 sp.provider_id = dp.provider
                 sp.model_id = dp.model_id
                 sp.voice_id = dp.default_voice_id
                 sp.default_style = dp.default_style
                 sp.speech_rate = dp.default_speech_rate
+                sp.voice_inconsistency_warning = None
 
     sync_subtitles_to_dubbing(db, dp)
     return build_dubbing_state_payload(db, dp)
@@ -629,6 +638,8 @@ def update_dubbing_segment(
     payload: DubbingSegmentUpdateRequest,
     db: Session = Depends(get_db),
 ):
+    from app.services.prosody_service import EMOTION_PRESETS, parse_segment_prosody
+
     dp = ensure_dubbing_project(db, project_id)
     seg = db.get(DubbingSegment, segment_id)
     if not seg or seg.dubbing_project_id != dp.id:
@@ -643,6 +654,31 @@ def update_dubbing_segment(
         seg.rate_locked = payload.rate_locked
     if payload.style is not None:
         seg.style = payload.style
+    if payload.emotion is not None or payload.spoken_text is not None:
+        cur_pros = parse_segment_prosody(seg.prosody_json, seg.translated_text)
+        if payload.emotion is not None:
+            emo = payload.emotion.strip().lower()
+            if emo in EMOTION_PRESETS:
+                preset = EMOTION_PRESETS[emo]
+                cur_pros["emotion"] = emo
+                cur_pros["emotion_vi"] = preset["label_vi"]
+                cur_pros["temperature"] = preset["temperature"]
+                cur_pros["top_k"] = preset["top_k"]
+                cur_pros["top_p"] = preset["top_p"]
+                cur_pros["pitch_semitones"] = preset["pitch_bias"]
+                cur_pros["delivery_rate"] = preset["rate_bias"]
+                cur_pros["energy_gain"] = preset["energy_bias"]
+                cur_pros["source"] = "manual"
+        if payload.spoken_text is not None:
+            cleaned = payload.spoken_text.strip()
+            if cleaned:
+                cur_pros["spoken_text"] = cleaned
+                cur_pros["custom_spoken"] = True
+                cur_pros["source"] = "manual"
+        seg.prosody_json = json.dumps(cur_pros, ensure_ascii=False)
+        if seg.generation_status in {"SYNCED", "COMPLETED", "CACHED"}:
+            seg.generation_status = "PENDING"
+        sync_subtitles_to_dubbing(db, dp)
     if payload.generation_status is not None:
         seg.generation_status = payload.generation_status
     db.flush()
@@ -746,13 +782,33 @@ def stream_segment_audio(project_id: str, segment_id: str, db: Session = Depends
 @router.post("/projects/{project_id}/dubbing/mix")
 def mix_project_dubbing(project_id: str, db: Session = Depends(get_db)):
     dp = ensure_dubbing_project(db, project_id)
+    segs = list(
+        db.scalars(select(DubbingSegment).where(DubbingSegment.dubbing_project_id == dp.id)).all()
+    )
+    dubbed_count = sum(
+        1
+        for s in segs
+        if s.generation_status in {"SYNCED", "COMPLETED", "CACHED"}
+        and (
+            (s.synced_audio_path and Path(s.synced_audio_path).is_file())
+            or (s.audio_asset_path and Path(s.audio_asset_path).is_file())
+        )
+    )
+    if dubbed_count == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Chưa có câu lồng tiếng nào được tạo. Hãy bấm 'Bắt đầu lồng tiếng' ở Bước 2 trước khi trộn.",
+        )
+
     job = DubbingJob(
         dubbing_project_id=dp.id,
         project_id=project_id,
         job_type="sync",
         state="PENDING",
         progress_percent=0.0,
-        current_step_message="Đang đồng bộ và trộn audio FFmpeg...",
+        total_items=dubbed_count,
+        completed_items=dubbed_count,
+        current_step_message=f"Đang hòa âm {dubbed_count} câu lồng tiếng với nhạc nền FFmpeg...",
         options_json="{}",
     )
     db.add(job)

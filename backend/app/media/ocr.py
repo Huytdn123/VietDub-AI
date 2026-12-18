@@ -1340,17 +1340,23 @@ def extract_burned_in_subtitles_ocr_with_report(
                     if bbox_dict is not None:
                         if built[-1].bbox is not None:
                             pb = built[-1].bbox
-                            # Keep covering outer union bounds within same continuous cue so glyphs never peek out
+                            pb_y1, pb_y2 = pb["y"], pb["y"] + pb["h"]
+                            cb_y1, cb_y2 = bbox_dict["y"], bbox_dict["y"] + bbox_dict["h"]
+                            v_gap = max(0.0, cb_y1 - pb_y2, pb_y1 - cb_y2)
                             ux1 = min(pb["x"], bbox_dict["x"])
-                            uy1 = min(pb["y"], bbox_dict["y"])
+                            uy1 = min(pb_y1, cb_y1)
                             ux2 = max(pb["x"] + pb["w"], bbox_dict["x"] + bbox_dict["w"])
-                            uy2 = max(pb["y"] + pb["h"], bbox_dict["y"] + bbox_dict["h"])
-                            built[-1].bbox = {
-                                "x": round(ux1, 4),
-                                "y": round(uy1, 4),
-                                "w": round(max(0.02, ux2 - ux1), 4),
-                                "h": round(max(0.02, uy2 - uy1), 4),
-                            }
+                            uy2 = max(pb_y2, cb_y2)
+                            union_h = uy2 - uy1
+                            if v_gap <= 0.10 and union_h <= max(0.32, max(pb["h"], bbox_dict["h"]) * 1.65):
+                                built[-1].bbox = {
+                                    "x": round(ux1, 4),
+                                    "y": round(uy1, 4),
+                                    "w": round(max(0.02, ux2 - ux1), 4),
+                                    "h": round(max(0.02, union_h), 4),
+                                }
+                            elif bbox_dict["h"] <= pb["h"] and (reg_id == "bottom" or bbox_dict["y"] >= pb["y"]):
+                                built[-1].bbox = bbox_dict
                         else:
                             built[-1].bbox = bbox_dict
                         if built[-1].region_id == reg_id or reg_id == "bottom":

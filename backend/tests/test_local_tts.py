@@ -473,6 +473,20 @@ def test_e2e_local_tts_multispeaker_mix_mp4_export_without_gemini(
     wav_r = client.post(f"/api/projects/{proj_id}/dubbing/export", json={"format": "wav"})
     assert wav_r.status_code == 200 and Path(wav_r.json()["output_path"]).is_file()
 
+    # Mix-only job when dubbed segments exist finishes with sync status message
+    mix_ok = client.post(f"/api/projects/{proj_id}/dubbing/mix")
+    assert mix_ok.status_code == 200
+    assert mix_ok.json()["job_type"] == "sync"
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline:
+        st_mix = client.get(f"/api/projects/{proj_id}/dubbing").json()
+        lj = st_mix.get("latest_job") or {}
+        if lj.get("state") in {"COMPLETED", "FAILED"}:
+            assert lj["state"] == "COMPLETED"
+            assert "hòa âm" in lj["current_step_message"].lower()
+            break
+        time.sleep(0.25)
+
     # Regression check: existing project dashboard, subtitles, settings, and Gemini providers API remain healthy
     assert client.get("/api/dashboard").status_code == 200
     assert client.get("/api/providers/status").status_code == 200
@@ -1212,6 +1226,339 @@ def test_gemini_translation_sequential_model_fallback(isolated_app, monkeypatch:
         assert len(segs) == 24 and all(s.translated_text.startswith("VI ") for s in segs)
         warn_logs = db.scalars(select(ProcessingLog).where(ProcessingLog.job_id == job_id, ProcessingLog.level == "WARNING")).all()
         assert any("gemma-4-31b-it" in lg.message for lg in warn_logs)
+
+
+def test_single_voice_mode_and_expressive_prosody_safety(isolated_app, tmp_path: Path):
+    """Verify default single_voice narration across multiple speaker tags & expressive prosody helpers."""
+    from app.services.prosody_service import (
+        analyze_project_prosody,
+        prosody_cache_signature,
+        sanitize_spoken_text,
+    )
+
+    client, _, _ = isolated_app
+    with session_scope() as db:
+        proj = Project(name="SingleVoiceTest", source_type="local", subtitle_mode="auto")
+        db.add(proj)
+        db.flush()
+        track = SubtitleTrack(project_id=proj.id, name="VI", source_kind="translated", language="vi", is_active=True)
+        db.add(track)
+        db.flush()
+        db.add_all([
+            SubtitleSegment(
+                project_id=proj.id, track_id=track.id, segment_index=1,
+                start_seconds=0.2, end_seconds=2.0,
+                original_text="Watch out!", translated_text="Cẩn thận đấy!", speaker_id="SPEAKER_01", review_status="ok",
+            ),
+            SubtitleSegment(
+                project_id=proj.id, track_id=track.id, segment_index=2,
+                start_seconds=2.3, end_seconds=4.5,
+                original_text="I see it.", translated_text="Tôi thấy rồi.", speaker_id="SPEAKER_02", review_status="ok",
+            ),
+        ])
+        proj_id = proj.id
+
+    st = client.get(f"/api/projects/{proj_id}/dubbing").json()
+    assert st["dubbing_project"]["mode"] == "single_voice"
+    assert st["dubbing_project"]["expressive_mode"] is True
+    assert all(seg["voice_id"] == "Hải Đăng" for seg in st["segments"])
+
+    # Attempting to mix before synthesizing any sentence must be rejected cleanly
+    empty_mix = client.post(f"/api/projects/{proj_id}/dubbing/mix")
+    assert empty_mix.status_code == 400
+    assert "chưa có câu lồng tiếng" in empty_mix.json()["detail"].lower()
+
+    upd = client.put(
+        f"/api/projects/{proj_id}/dubbing/settings",
+        json={"default_voice_id": "Trúc Ly", "mode": "single_voice"},
+    )
+    assert upd.status_code == 200
+    assert all(seg["voice_id"] == "Trúc Ly" for seg in upd.json()["segments"])
+
+    # Spoken text sanitization blocks hallucinated rewrites while allowing natural punctuation
+    assert sanitize_spoken_text("Tôi không sao đâu", "Tôi không sao đâu...") == "Tôi không sao đâu..."
+    assert sanitize_spoken_text("Tôi không sao đâu", "Một câu bịa đặt hoàn toàn khác biệt dài dòng") == "Tôi không sao đâu"
+
+    # Cache key isolates prosody change while ignoring timestamp shifts
+    base_ck = compute_tts_cache_key(
+        text="Xin chào", provider_id="vieneu", model_id="v3-turbo-int8", voice_id="Trúc Ly", language="vi-VN", style="neutral", speed=1.0
+    )
+    emo_ck = compute_tts_cache_key(
+        text="Xin chào", provider_id="vieneu", model_id="v3-turbo-int8", voice_id="Trúc Ly", language="vi-VN", style="neutral", speed=1.0,
+        spoken_text="Xin chào!", prosody_sig=prosody_cache_signature({"emotion": "cheerful", "spoken_text": "Xin chào!", "temperature": 0.88}, expressive_enabled=True),
+    )
+    assert base_ck != emo_ck
+
+    # Offline acoustic prosody + rubberband formant pitch shift
+    src_wav = _create_tone_wav(tmp_path / "src_actor.wav", 4.8, freq_hz=210.0, sample_rate=44100)
+    with session_scope() as db:
+        pros_map = analyze_project_prosody(
+            db,
+            segments=[
+                {"id": "segA", "start_ms": 200, "end_ms": 2000, "source_text": "Watch out!", "translated_text": "Cẩn thận đấy!"},
+                {"id": "segB", "start_ms": 2300, "end_ms": 4500, "source_text": "Wait...", "translated_text": "Khoan đã..."},
+            ],
+            vocals_wav_path=src_wav,
+            source_wav_path=src_wav,
+            temp_dir=tmp_path / "pros",
+            use_gemini=False,
+        )
+    assert set(pros_map.keys()) == {"segA", "segB"}
+    assert "pitch_semitones" in pros_map["segA"] and "energy_gain" in pros_map["segA"]
+
+    pitched_out = tmp_path / "pitched.wav"
+    raw_seg = _create_tone_wav(tmp_path / "seg_tone.wav", 1.2, freq_hz=180.0)
+    sync_meta = sync_segment_audio(raw_seg, pitched_out, start_ms=0, end_ms=1500, requested_rate=1.02, pitch_semitones=0.6)
+    assert pitched_out.is_file() and sync_meta["audio_duration_ms"] > 800
+
+    # Clean instrumental stem bypasses stereotools center cancellation in mix_dubbing_audio
+    inst_stem = tmp_path / "inst_44k.wav"
+    _create_tone_wav(inst_stem, 2.0, freq_hz=220.0, sample_rate=44100)
+    mixed_out = tmp_path / "mixed_stem.wav"
+    mix_dubbing_audio(
+        source_video_path=None,
+        dialogue_wav=pitched_out,
+        mixed_out_wav=mixed_out,
+        mix_settings={"source_mode": "vocal_removed_bg", "tts_volume": 1.0, "bg_volume": 0.8, "sfx_volume": 0.8},
+        instrumental_wav_path=inst_stem,
+    )
+    info = measure_audio_info(mixed_out)
+    assert info["sample_rate"] == 48000 and info["channels"] == 2
+
+    # Real UVR MDX-NET stem separation check when model weight is cached locally
+    uvr_weight = REPO_ROOT / "storage" / "tts_models" / "uvr_cache" / "UVR-MDX-NET-Inst_HQ_3.onnx"
+    if uvr_weight.is_file():
+        local_tts_manager.apply_settings(models_cache_dir=str((REPO_ROOT / "storage" / "tts_models").resolve()))
+        sep_inst = tmp_path / "sep_inst.wav"
+        sep_voc = tmp_path / "sep_voc.wav"
+        sep_res = local_tts_manager.separate_audio_stems(
+            task_id="test_uvr_sep",
+            input_wav_path=inst_stem,
+            instrumental_out_path=sep_inst,
+            vocals_out_path=sep_voc,
+        )
+        assert sep_res["ok"] is True
+        assert sep_inst.is_file() and sep_voc.is_file()
+
+
+def test_responsive_subtitle_wrap_preserves_multiline_and_shrinks_font():
+    """Verify dense/multi-line subtitles expand horizontally up to ~96% and auto-shrink font cleanly without excessive vertical wrapping."""
+    from types import SimpleNamespace
+    from app.media.adaptive_mask import compute_adaptive_mask_layout
+    from app.media.subtitle_io import format_ass
+
+    # Case #198: 3 natural lines (~32-47 chars) must expand & stay strictly 3 lines instead of breaking into 5 lines
+    seg_198 = SimpleNamespace(
+        start_seconds=1.0,
+        end_seconds=5.5,
+        original_text="制片人\n导演\n作品",
+        translated_text=(
+            "Nhà sản xuất: Hạ Thiên Muội Muội\n"
+            "Đạo diễn, biên kịch, hậu kỳ: Trương Vấn Sơ\n"
+            "Tác phẩm của Văn hóa Hạ Quả - tháng 10 năm 2026"
+        ),
+        speaker_id=None,
+    )
+    layout_198 = compute_adaptive_mask_layout(
+        primary_text=seg_198.translated_text,
+        style_config={"font_size": 44, "max_width_percent": 78, "mask_enabled": False},
+        play_res_x=1280,
+        play_res_y=720,
+    )
+    assert len(layout_198.lines) == 3
+
+    # Case #200: 7-line credit block keeps explicit line breaks and auto-shrinks height <= 42% of frame
+    credits_7 = (
+        "Mã Ái Giác vai Bà Chanh\n"
+        "Vương Huyễn Lâm vai Thầy tuyển sinh Học viện Kiến trúc Đài Thành\n"
+        "Cao Khắc Kế vai Bà Phơi Vải\n"
+        "Phổ Giai Mỹ vai Cô bé ăn chanh\n"
+        "Cao Can Văn vai Chị Phơi Thóc\n"
+        "Cao Mỹ Hoa, Mã Bá Tứ, Lưu Ngưu Tự vai Các chị Đập Vải\n"
+        "Lưu Bình Mộc vai Chú Đội Ngựa"
+    )
+    seg_200 = SimpleNamespace(start_seconds=6.0, end_seconds=8.0, original_text="", translated_text=credits_7, speaker_id=None)
+    layout_200 = compute_adaptive_mask_layout(
+        primary_text=credits_7,
+        style_config={"font_size": 44, "max_width_percent": 78, "mask_enabled": False},
+        play_res_x=1280,
+        play_res_y=720,
+    )
+    base_fs = int(round(44 * (720 / 480.0) * 0.72))
+    assert len(layout_200.lines) == 7
+    assert layout_200.font_px < base_fs
+    assert layout_200.box_h <= int(720 * 0.44)
+
+    # Case #203: very long 5-line text expands horizontally & shrinks cleanly in ASS export too
+    long_5 = (
+        "Khi chúng hòa quyện thành Chanh Xanh Hương Lan,\n"
+        "chúng tôi cũng mong mang vẻ đẹp của ly trà này đến với nhiều vùng đất nơi các em nhỏ đang khôn lớn\n"
+        "Ông Không Pha Trà & Quỹ Nhất mang tiếng hát quê trà vang xa — Muốn hát cứ hát, hát thật hết sảy\n"
+        "[Ông Không Pha Trà] Hoạt động thiện nguyện giáo dục thẩm mỹ cho trẻ em nông thôn đến với Trường Trung tâm xã Phổ Nghĩa\n"
+        "\"Mỗi ly Chanh Xanh Hương Lan bán ra đều sẽ góp một phần sức lực cho dự án thiện nguyện vì trẻ em nông thôn.\""
+    )
+    seg_203 = SimpleNamespace(start_seconds=9.0, end_seconds=12.0, original_text="", translated_text=long_5, speaker_id=None)
+    layout_203 = compute_adaptive_mask_layout(
+        primary_text=long_5,
+        style_config={"font_size": 44, "max_width_percent": 78, "mask_enabled": False},
+        play_res_x=1280,
+        play_res_y=720,
+    )
+    assert layout_203.expanded_horizontally is True
+    assert layout_203.font_px < base_fs
+    assert layout_203.box_h <= int(720 * 0.44)
+
+    ass_out = format_ass(
+        [seg_198, seg_200, seg_203],
+        content_mode="vietnamese",
+        style_config={"font_size": 44, "max_width_percent": 78, "mask_enabled": False},
+        play_res_x=1280,
+        play_res_y=720,
+    )
+    assert r"\fs" in ass_out
+    assert ",26,26,0,," in ass_out
+
+    # Per-segment explicit manual_font_size preserves user-chosen font size without auto-shrinking
+    locked_198 = compute_adaptive_mask_layout(
+        primary_text=seg_198.translated_text,
+        style_config={"font_size": 34, "max_width_percent": 92, "mask_enabled": False, "manual_font_size": True},
+        play_res_x=1280,
+        play_res_y=720,
+    )
+    assert locked_198.font_px == int(round(34 * (720 / 480.0) * 0.72))
+
+    # Case #204 (3 lines, ~253 chars) must stay significantly larger than denser #203 (5 lines, ~467 chars)
+    long_3 = (
+        "Khi chúng hòa quyện thành Chanh Xanh Hương Lan,\n"
+        "chúng tôi cũng mong mang vẻ đẹp của ly trà này đến với nhiều vùng đất nơi các em nhỏ đang khôn lớn\n"
+        "\"Mỗi ly Chanh Xanh Hương Lan bán ra đều sẽ góp một phần sức lực cho dự án thiện nguyện vì trẻ em nông thôn.\""
+    )
+    layout_204 = compute_adaptive_mask_layout(
+        primary_text=long_3,
+        style_config={"font_size": 44, "max_width_percent": 92, "mask_enabled": False},
+        play_res_x=1280,
+        play_res_y=720,
+    )
+    assert layout_204.font_px > layout_203.font_px + 4
+    assert layout_204.box_h <= int(720 * 0.40)
+
+    # Same differentiation in bilingual mode (#204 3+3 lines vs #203 5+5 lines)
+    zh_5 = (
+        "当它们相遇成为兰香青柠,我们也想让这一杯的美好\n"
+        "去往更多孩子生长的地方\n"
+        "爷爷不泡茶壹基金把茶乡的歌声唱给远方——想唱就唱唱得板扎\n"
+        "【爷爷不泡茶】乡村儿童美育公益行动走进普义乡中心学校\n"
+        "「每售出一杯兰香青柠,都将为乡村儿童公益项目贡献一份力量。」"
+    )
+    zh_3 = (
+        "当它们相遇成为兰香青柠,我们也想让这一杯的美好\n"
+        "去往更多孩子生长的地方\n"
+        "「每售出一杯兰香青柠,都将为乡村儿童公益项目贡献一份力量。」"
+    )
+    bi_203 = compute_adaptive_mask_layout(
+        primary_text=long_5, secondary_text=zh_5,
+        style_config={"font_size": 40, "max_width_percent": 92, "mask_enabled": False},
+        play_res_x=1280, play_res_y=720,
+    )
+    bi_204 = compute_adaptive_mask_layout(
+        primary_text=long_3, secondary_text=zh_3,
+        style_config={"font_size": 40, "max_width_percent": 92, "mask_enabled": False},
+        play_res_x=1280, play_res_y=720,
+    )
+    assert bi_204.font_px > bi_203.font_px + 4
+
+    # Corrupt oversized OCR union bbox (e.g. h=0.6475 on 1-line cue #26) must NOT blow up mask box
+    # AND custom_roi_box scan zones (0.96 x 0.28) must be rejected in favor of tight neighbor band
+    from app.media.adaptive_mask import infer_neighbor_ocr_fallbacks, sanitize_ocr_bbox_for_cue
+    from app.media.subtitle_io import extract_tight_ocr_roi_fallback, format_ass, SubtitleCue
+
+    fake_media = type(
+        "FakeMedia",
+        (),
+        {
+            "ocr_probe_json": '{"custom_roi_box": {"x": 0.02, "y": 0.70, "w": 0.96, "h": 0.28}}'
+        },
+    )()
+    assert extract_tight_ocr_roi_fallback(fake_media) is None
+
+    cues = [
+        SubtitleCue(
+            start_seconds=93.36,
+            end_seconds=94.74,
+            original_text="我忘记你还在上面",
+            translated_text="Ông quên mất cháu vẫn còn ở trên,",
+            region_id="bottom",
+            bbox={"x": 0.322, "y": 0.867, "w": 0.356, "h": 0.0815},
+        ),
+        SubtitleCue(
+            start_seconds=95.04,
+            end_seconds=97.14,
+            original_text="就把梯子借给了小舅了",
+            translated_text="nên cho cậu út mượn cái thang mất rồi.",
+            region_id="bottom",
+            bbox={"x": 0.0, "y": 0.2974, "w": 0.933, "h": 0.6475},
+        ),
+        SubtitleCue(
+            start_seconds=97.44,
+            end_seconds=100.68,
+            original_text="这也忘那也忘的你干脆住舅舅家得了",
+            translated_text="Cái gì ông cũng quên thế thì ông sang nhà cậu ở luôn cho rồi!",
+            region_id="bottom",
+            bbox={"x": 0.142, "y": 0.867, "w": 0.716, "h": 0.0815},
+        ),
+    ]
+    fallbacks = infer_neighbor_ocr_fallbacks(cues)
+    assert 1 in fallbacks
+    fb_26 = fallbacks[1]
+    assert fb_26["h"] <= 0.10
+    assert fb_26["w"] < 0.60
+    assert abs(fb_26["y"] - 0.867) < 0.02
+
+    sanitized_26 = sanitize_ocr_bbox_for_cue(cues[1].bbox, cues[1].original_text, fb_26)
+    assert sanitized_26 == fb_26
+    layout_26 = compute_adaptive_mask_layout(
+        primary_text=cues[1].translated_text,
+        style_config={"font_size": 40, "mask_enabled": True, "mask_auto_layout": True},
+        play_res_x=1280,
+        play_res_y=720,
+        ocr_bbox=sanitized_26,
+    )
+    assert layout_26.box_h < int(720 * 0.16)
+    assert layout_26.box_y > int(720 * 0.78)
+    ass_out = format_ass(
+        cues,
+        content_mode="vietnamese",
+        style_config={"font_size": 40, "mask_enabled": True, "mask_auto_layout": True},
+        play_res_x=1280,
+        play_res_y=720,
+        fallback_ocr_bbox=extract_tight_ocr_roi_fallback(fake_media),
+    )
+    assert "nên cho cậu út mượn cái thang mất rồi." in ass_out
+
+    # Multi-line end credits (e.g. 7 cast lines spanning 75% of screen height) must be preserved, NOT trimmed
+    credits_bbox = {"x": 0.15, "y": 0.08, "w": 0.70, "h": 0.75}
+    assert sanitize_ocr_bbox_for_cue(credits_bbox, credits_7, fb_26) == credits_bbox
+
+
+def test_extend_segment_timings_for_cps():
+    from types import SimpleNamespace
+    from app.pipeline.smart_fix import SubtitleLimits, extend_segment_timings_for_cps
+
+    limits = SubtitleLimits(target_cps_max=20.0, max_duration_seconds=7.0)
+    # 40 chars in 1.0s = 40 CPS (>20); next seg starts at 2.5s -> can extend up to 2.42s (gap 0.08s)
+    s1 = SimpleNamespace(segment_index=0, region_id="default", start_seconds=0.0, end_seconds=1.0, original_text="", translated_text="A" * 40)
+    # 10 chars in 1.0s = 10 CPS (<=20) -> untouched
+    s2 = SimpleNamespace(segment_index=1, region_id="default", start_seconds=2.5, end_seconds=3.5, original_text="", translated_text="B" * 10)
+    # 50 chars in 0.7s = 71.4 CPS -> last seg capped by media_duration_seconds=5.0
+    s3 = SimpleNamespace(segment_index=2, region_id="default", start_seconds=3.8, end_seconds=4.5, original_text="", translated_text="C" * 50)
+
+    updated = extend_segment_timings_for_cps([s1, s2, s3], limits, media_duration_seconds=5.0)
+    assert updated == 2
+    assert 2.0 <= s1.end_seconds <= 2.42
+    assert s2.end_seconds == 3.5
+    assert s3.end_seconds == 5.0
+
+
 
 
 

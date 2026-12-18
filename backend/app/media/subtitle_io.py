@@ -6,7 +6,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-from app.media.adaptive_mask import build_ass_vector_rect, compute_adaptive_mask_layout, wrap_block
+from app.media.adaptive_mask import (
+    build_ass_vector_rect,
+    compute_adaptive_mask_layout,
+    infer_neighbor_ocr_fallbacks,
+    sanitize_ocr_bbox_for_cue,
+    wrap_block,
+)
 
 
 @dataclass
@@ -406,7 +412,7 @@ def to_iso639_2_lang(lang: Optional[str]) -> str:
 
 
 def extract_tight_ocr_roi_fallback(media: Any) -> Optional[Dict[str, float]]:
-    """Return a tight subtitle-band ROI box (h <= 0.42) from media OCR probe as fallback when segment bbox is missing."""
+    """Return a tight subtitle-band ROI box (h <= 0.18, area <= 0.14) from media OCR probe as fallback."""
     if media is None:
         return None
     raw = getattr(media, "ocr_probe_json", None)
@@ -436,7 +442,7 @@ def extract_tight_ocr_roi_fallback(media: Any) -> Optional[Dict[str, float]]:
             h = float(item.get("h", 0.0))
         except Exception:
             continue
-        if 0.02 <= h <= 0.42 and w >= 0.08 and 0.0 <= x <= 0.98 and 0.0 <= y <= 0.98:
+        if 0.02 <= h <= 0.18 and w >= 0.08 and (w * h) <= 0.14 and 0.0 <= x <= 0.98 and 0.0 <= y <= 0.98:
             valid.append({"x": round(x, 4), "y": round(y, 4), "w": round(min(1.0 - x, w), 4), "h": round(min(1.0 - y, h), 4)})
     if not valid:
         return None
@@ -600,8 +606,11 @@ def format_ass(
                 return None
         return None
 
+    segs_list = list(segments)
+    neighbor_fallbacks = infer_neighbor_ocr_fallbacks(segs_list)
+
     events: List[str] = []
-    for seg in segments:
+    for seg_idx, seg in enumerate(segs_list):
         start = max(0.0, float(seg.start_seconds))
         end = max(start + 0.05, float(seg.end_seconds))
         speaker = (getattr(seg, "speaker_id", None) or "").replace(",", " ")
@@ -610,7 +619,11 @@ def format_ass(
 
         seg_override = _read_seg_json_dict(seg, "style_override", "style_override_json")
         seg_bbox = _read_seg_json_dict(seg, "bbox", "bbox_json")
-        eff_bbox = seg_bbox if isinstance(seg_bbox, dict) else fallback_ocr_bbox
+        eff_bbox = sanitize_ocr_bbox_for_cue(
+            seg_bbox,
+            orig or trans,
+            neighbor_fallbacks.get(seg_idx, fallback_ocr_bbox),
+        )
         seg_conf = getattr(seg, "confidence", None)
         explicit_seg_mask = isinstance(seg_override, dict) and seg_override.get("mask_enabled") is True
         eff_st = {**st, **seg_override} if seg_override else st
@@ -686,36 +699,56 @@ def format_ass(
             )
             continue
 
-        balanced_max_w = play_res_x * (max(35, min(100, max_width_pct)) / 100.0)
-        sec_css_font = max(8.0, css_font * 0.82)
-        if content_mode == "bilingual" and trans and orig and trans != orig:
-            orig_wrapped = "\n".join(wrap_block(orig, sec_css_font, balanced_max_w)) or orig
-            trans_wrapped = "\n".join(wrap_block(trans, css_font, balanced_max_w)) or trans
+        layout = compute_adaptive_mask_layout(
+            primary_text=(
+                (orig or trans) if content_mode == "bilingual" and resolved_order == "original_first" and trans and orig and trans != orig
+                else (_select_segment_text(seg, content_mode, bilingual_order=resolved_order) if content_mode != "bilingual" else (trans or orig))
+            ),
+            secondary_text=(
+                (trans if resolved_order == "original_first" else orig)
+                if (content_mode == "bilingual" and trans and orig and trans != orig)
+                else ""
+            ),
+            style_config={**eff_st, "mask_enabled": False},
+            play_res_x=play_res_x,
+            play_res_y=play_res_y,
+        )
+        if not layout.lines:
+            continue
+
+        p_lines = layout.lines[: layout.primary_line_count]
+        s_lines = layout.lines[layout.primary_line_count :]
+        eff_p_fs = max(10, int(round(layout.font_px * ass_em_factor)))
+        eff_s_fs = max(10, int(round(layout.secondary_font_px * ass_em_factor)))
+        shrunk = layout.font_px < css_font * 0.96
+        fs_override = rf"{{\fs{eff_p_fs}}}" if shrunk else ""
+
+        if content_mode == "bilingual" and trans and orig and trans != orig and s_lines:
+            orig_wrapped = "\n".join(p_lines if resolved_order == "original_first" else s_lines)
+            trans_wrapped = "\n".join(s_lines if resolved_order == "original_first" else p_lines)
+            sec_override = rf"{{\rBilingualSecondary\fs{eff_s_fs}}}" if shrunk else r"{\rBilingualSecondary}"
+            pri_override = rf"{{\rDefault\fs{eff_p_fs}}}" if shrunk else r"{\rDefault}"
             if resolved_order == "original_first":
-                ass_text = (
-                    r"{\rBilingualSecondary}"
-                    + _escape_ass_text(orig_wrapped)
-                    + r"\N{\rDefault}"
-                    + _escape_ass_text(trans_wrapped)
-                )
+                ass_text = sec_override + _escape_ass_text(orig_wrapped) + r"\N" + pri_override + _escape_ass_text(trans_wrapped)
             else:
-                ass_text = (
-                    _escape_ass_text(trans_wrapped)
-                    + r"\N{\rBilingualSecondary}"
-                    + _escape_ass_text(orig_wrapped)
-                )
+                ass_text = fs_override + _escape_ass_text(trans_wrapped) + r"\N" + sec_override + _escape_ass_text(orig_wrapped)
         else:
-            raw = _select_segment_text(seg, content_mode, bilingual_order=resolved_order)
-            if not raw:
+            raw_joined = "\n".join(p_lines)
+            if not raw_joined:
                 continue
-            wrapped_raw = "\n".join(wrap_block(raw, css_font, balanced_max_w)) or raw
-            ass_text = _escape_ass_text(wrapped_raw)
+            ass_text = fs_override + _escape_ass_text(raw_joined)
 
         if pos_tag:
             ass_text = pos_tag + ass_text
 
+        ev_ml = ev_mr = "0"
+        if layout.expanded_horizontally:
+            safe_ev_margin = str(max(8, int(round(play_res_x * 0.02))))
+            ev_ml = safe_ev_margin
+            ev_mr = safe_ev_margin
+
         events.append(
-            f"Dialogue: 0,{format_timestamp_ass(start)},{format_timestamp_ass(end)},Default,{speaker},0,0,0,,{ass_text}"
+            f"Dialogue: 0,{format_timestamp_ass(start)},{format_timestamp_ass(end)},Default,{speaker},{ev_ml},{ev_mr},0,,{ass_text}"
         )
 
     return "\n".join(header + events) + "\n"

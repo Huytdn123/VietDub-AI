@@ -558,6 +558,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  extendCpsTiming: (projectId: string) =>
+    apiFetch<{ updated_count: number; segments: SubtitleSegment[] }>(
+      `/api/projects/${projectId}/subtitles/extend-cps-timing`,
+      { method: 'POST' }
+    ),
   activateTrack: (projectId: string, trackId: string) =>
     apiFetch<{ active_track_id: string }>(`/api/projects/${projectId}/subtitles/tracks/${trackId}/activate`, {
       method: 'POST',
@@ -868,6 +873,21 @@ export interface DubbingSpeaker {
   notes?: string | null
 }
 
+export interface DubbingSegmentProsody {
+  emotion: string
+  emotion_vi: string
+  spoken_text: string
+  temperature: number
+  top_k: number
+  top_p: number
+  pitch_semitones: number
+  delivery_rate: number
+  energy_gain: number
+  style: string
+  source: string
+  custom_spoken: boolean
+}
+
 export interface DubbingSegment {
   id: string
   dubbing_project_id: string
@@ -897,6 +917,7 @@ export interface DubbingSegment {
   error_message?: string | null
   rate_locked: boolean
   has_audio: boolean
+  prosody?: DubbingSegmentProsody
 }
 
 export interface DubbingJob {
@@ -933,6 +954,8 @@ export interface DubbingProjectState {
     mix_settings: Record<string, any>
     separation_mode: string
     separation_quality_note?: string | null
+    separated_stems_available?: boolean
+    expressive_mode?: boolean
     mixed_audio_available: boolean
     legacy_gemini_migrated: boolean
   }

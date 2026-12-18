@@ -17,7 +17,7 @@ from app.database import get_db
 from app.media.ffmpeg import MediaProcessingError, burn_in_subtitles
 from app.media.subtitle_io import extract_tight_ocr_roi_fallback, format_ass, format_srt, format_vtt
 from app.models import MediaFile, Project, SubtitleSegment, SubtitleTrack
-from app.pipeline.smart_fix import SubtitleLimits
+from app.pipeline.smart_fix import SubtitleLimits, extend_segment_timings_for_cps
 from app.pipeline.validator import validate_segments
 from app.routers.serializers import serialize_segment, serialize_track
 from app.schemas import (
@@ -497,6 +497,45 @@ def bulk_update_subtitles(project_id: str, payload: SubtitleBulkRequest, db: Ses
         after_snapshot=after,
     )
     return {"segments": [serialize_segment(s) for s in updated]}
+
+
+@router.post("/projects/{project_id}/subtitles/extend-cps-timing")
+def extend_subtitles_cps_timing(project_id: str, db: Session = Depends(get_db)):
+    project = db.get(Project, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Không tìm thấy dự án.")
+    track = _get_active_track(db, project_id)
+    segs = db.scalars(
+        select(SubtitleSegment).where(SubtitleSegment.track_id == track.id).order_by(SubtitleSegment.segment_index)
+    ).all()
+    if not segs:
+        return {"updated_count": 0, "segments": []}
+
+    media = db.get(MediaFile, project.media_id) if project.media_id else None
+    media_dur = float(media.duration_seconds) if (media and media.duration_seconds) else None
+    limits = SubtitleLimits.from_app_config(get_app_settings(db))
+    before = _capture_track_snapshot(db, track.id)
+    updated_count = extend_segment_timings_for_cps(
+        list(segs),
+        limits,
+        media_duration_seconds=media_dur,
+    )
+    if updated_count > 0:
+        db.flush()
+        after = _capture_track_snapshot(db, track.id)
+        record_change_history(
+            db,
+            project_id=project_id,
+            track_id=track.id,
+            action="manual_edit",
+            summary=f"Tự động nới thời lượng kết thúc cho {updated_count} câu để giảm CPS",
+            before_snapshot=before,
+            after_snapshot=after,
+        )
+    return {
+        "updated_count": updated_count,
+        "segments": [serialize_segment(s) for s in segs],
+    }
 
 
 @router.post("/projects/{project_id}/subtitles/tracks/{track_id}/activate")

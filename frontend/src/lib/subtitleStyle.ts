@@ -43,6 +43,7 @@ export interface SubtitleStyleConfig {
   maskMaxWidthPct: number
   maskMaxHeightPct: number
   maskMinFontSize: number
+  manualFontSize?: boolean
 }
 
 export interface FontOption {
@@ -192,7 +193,7 @@ export const DEFAULT_SUBTITLE_STYLE: SubtitleStyleConfig = {
   marginV: 28,
   marginH: 20,
   lineSpacing: 1.25,
-  maxWidthPercent: 78,
+  maxWidthPercent: 92,
   bilingualOrder: 'translated_first',
   posX: null,
   posY: null,
@@ -204,6 +205,7 @@ export const DEFAULT_SUBTITLE_STYLE: SubtitleStyleConfig = {
   maskMaxWidthPct: 94,
   maskMaxHeightPct: 38,
   maskMinFontSize: 22,
+  manualFontSize: false,
 }
 
 export const SUBTITLE_STYLE_PRESETS: Record<StylePresetId, { label: string; description: string; patch: Partial<SubtitleStyleConfig> }> = {
@@ -383,6 +385,7 @@ export function toAssStyleConfig(style: SubtitleStyleConfig): AssStyleConfig {
     mask_max_width_pct: style.maskMaxWidthPct,
     mask_max_height_pct: style.maskMaxHeightPct,
     mask_min_font_size: style.maskMinFontSize,
+    ...(style.manualFontSize ? { manual_font_size: true } : {}),
   }
 }
 
@@ -439,6 +442,7 @@ export function fromAssStyleConfig(raw?: Record<string, any> | null, fallback = 
     maskMaxWidthPct: Number(raw.mask_max_width_pct ?? fallback.maskMaxWidthPct),
     maskMaxHeightPct: Number(raw.mask_max_height_pct ?? fallback.maskMaxHeightPct),
     maskMinFontSize: Number(raw.mask_min_font_size ?? fallback.maskMinFontSize),
+    manualFontSize: Boolean(raw.manual_font_size ?? false),
   }
 }
 
@@ -510,8 +514,9 @@ export function getTightOcrRoiFallback(
       typeof b.w === 'number' &&
       typeof b.h === 'number' &&
       b.h >= 0.02 &&
-      b.h <= 0.42 &&
-      b.w >= 0.08
+      b.h <= 0.18 &&
+      b.w >= 0.08 &&
+      b.w * b.h <= 0.14
   )
   if (candidates.length === 0) return null
   const best = [...candidates].sort((a, b) => b.y - a.y || a.h - b.h)[0]

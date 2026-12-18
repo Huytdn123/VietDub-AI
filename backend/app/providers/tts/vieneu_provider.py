@@ -146,6 +146,11 @@ class VieNeuTTSProvider(TTSProvider):
             if cand.is_file():
                 latent_path = cand
 
+        prosody = dict((extra_params or {}).get("prosody") or {})
+        temp_val = prosody.get("temperature")
+        top_k_val = prosody.get("top_k")
+        top_p_val = prosody.get("top_p")
+
         task_id = str((extra_params or {}).get("task_id") or f"vieneu_{output_path.stem}")
         allow_during_export = bool((extra_params or {}).get("allow_during_export", False))
 
@@ -159,6 +164,9 @@ class VieNeuTTSProvider(TTSProvider):
                 reference_audio_path=reference_audio_path,
                 latent_path=latent_path,
                 precision=prec,
+                temperature=float(temp_val) if temp_val is not None else None,
+                top_k=int(top_k_val) if top_k_val is not None else None,
+                top_p=float(top_p_val) if top_p_val is not None else None,
                 allow_during_export=allow_during_export,
             )
         except Exception as exc:
@@ -185,6 +193,7 @@ class VieNeuTTSProvider(TTSProvider):
                 "language": language,
                 "requested_speed": speed,
                 "style": style or "neutral",
+                "prosody": prosody,
             },
         )
 

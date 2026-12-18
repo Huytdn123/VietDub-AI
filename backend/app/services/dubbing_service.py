@@ -24,19 +24,21 @@ from app.models import (
 from app.providers.tts import DEFAULT_LOCAL_TTS_ENGINE, DEFAULT_LOCAL_TTS_PRECISION, get_tts_provider
 from app.providers.tts.voice_registry import resolve_project_dubbing_paths
 from app.security.validators import ValidationError, resolve_safe_path
+from app.services.prosody_service import parse_segment_prosody, prosody_cache_signature
 from app.services.settings_service import get_app_config
 
 DEFAULT_MIX_SETTINGS: Dict[str, Any] = {
     "source_mode": "vocal_removed_bg",
     "selected_audio_stream": 0,
     "tts_volume": 1.0,
-    "bg_volume": 0.65,
-    "sfx_volume": 0.65,
+    "bg_volume": 0.80,
+    "sfx_volume": 0.80,
     "ducking_enabled": True,
-    "ducking_db": -14.0,
+    "ducking_db": -10.0,
     "ducking_attack_ms": 80,
     "ducking_release_ms": 220,
     "limiter_enabled": True,
+    "expressive_mode": True,
 }
 
 
@@ -50,13 +52,15 @@ def compute_tts_cache_key(
     style: str,
     speed: float,
     latent_sig: str = "",
+    spoken_text: Optional[str] = None,
+    prosody_sig: str = "",
 ) -> str:
     """
     Deterministic content-only hash.
     Intentionally excludes start_ms, end_ms, offset_ms, volume, and timeline position
     so moving/adjusting timestamps never invalidates cached TTS audio.
     """
-    payload = {
+    payload: Dict[str, Any] = {
         "v": 2,
         "text": text.strip(),
         "provider_id": provider_id.strip().lower(),
@@ -67,6 +71,10 @@ def compute_tts_cache_key(
         "speed": round(float(speed or 1.0), 3),
         "latent_sig": latent_sig,
     }
+    if spoken_text is not None and spoken_text.strip() and spoken_text.strip() != text.strip():
+        payload["spoken_text"] = spoken_text.strip()
+    if prosody_sig and prosody_sig != "flat_neutral_v1":
+        payload["prosody_sig"] = prosody_sig
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -232,6 +240,15 @@ def sync_subtitles_to_dubbing(db: Session, dp: DubbingProject) -> List[DubbingSe
 
     proj_paths = resolve_project_dubbing_paths(dp.project_id)
     cache_dir = proj_paths["cache"]
+    is_single_voice = (dp.mode or "single_voice").strip().lower() == "single_voice"
+    mix_cfg = dict(DEFAULT_MIX_SETTINGS)
+    try:
+        parsed_mix = json.loads(dp.mix_settings_json or "{}")
+        if isinstance(parsed_mix, dict):
+            mix_cfg.update(parsed_mix)
+    except Exception:
+        pass
+    expressive_on = bool(mix_cfg.get("expressive_mode", True))
 
     synced_list: List[DubbingSegment] = []
     seen_sub_ids: set[str] = set()
@@ -241,6 +258,13 @@ def sync_subtitles_to_dubbing(db: Session, dp: DubbingProject) -> List[DubbingSe
         seen_sub_ids.add(seg.id)
         sk = (seg.speaker_id or "").strip() or "default_speaker"
         sp = speakers_by_key[sk]
+
+        eff_provider = dp.provider if is_single_voice else sp.provider_id
+        eff_model_id = dp.model_id if is_single_voice else sp.model_id
+        eff_voice_id = dp.default_voice_id if is_single_voice else sp.voice_id
+        eff_style = dp.default_style if is_single_voice else sp.default_style
+        eff_rate = dp.default_speech_rate if is_single_voice else sp.speech_rate
+        eff_vol = 1.0 if is_single_voice else sp.volume
 
         start_ms = max(0, int(round(seg.start_seconds * 1000.0)))
         end_ms = max(start_ms + 100, int(round(seg.end_seconds * 1000.0)))
@@ -254,20 +278,32 @@ def sync_subtitles_to_dubbing(db: Session, dp: DubbingProject) -> List[DubbingSe
         if cur_norm:
             prev_spoken_norm = cur_norm
             prev_spoken_end_ms = max(prev_spoken_end_ms, end_ms)
-        latent_sig = _voice_latent_signature(db, sp.voice_id)
+
+        ds = existing_by_sub_id.get(seg.id)
+        seg_prosody = (
+            parse_segment_prosody(ds.prosody_json, text)
+            if (ds is not None and expressive_on and ds.prosody_json)
+            else None
+        )
+        p_sig = prosody_cache_signature(seg_prosody, expressive_enabled=expressive_on) if seg_prosody else ""
+        p_spoken = seg_prosody.get("spoken_text") if seg_prosody else None
+        p_style = str(seg_prosody.get("style") or eff_style) if seg_prosody else eff_style
+
+        latent_sig = _voice_latent_signature(db, eff_voice_id)
         ck = compute_tts_cache_key(
             text=text,
-            provider_id=sp.provider_id,
-            model_id=sp.model_id,
-            voice_id=sp.voice_id,
+            provider_id=eff_provider,
+            model_id=eff_model_id,
+            voice_id=eff_voice_id,
             language=dp.language_code,
-            style=sp.default_style,
-            speed=sp.speech_rate,
+            style=p_style,
+            speed=eff_rate,
             latent_sig=latent_sig,
+            spoken_text=p_spoken,
+            prosody_sig=p_sig,
         )
         cached_wav = cache_dir / f"{ck}.wav"
 
-        ds = existing_by_sub_id.get(seg.id)
         if ds is None:
             has_cache = bool(text.strip()) and cached_wav.is_file()
             ds = DubbingSegment(
@@ -282,14 +318,14 @@ def sync_subtitles_to_dubbing(db: Session, dp: DubbingProject) -> List[DubbingSe
                 start_ms=start_ms,
                 end_ms=end_ms,
                 speaker_id=seg.speaker_id,
-                voice_id=sp.voice_id,
-                style=sp.default_style,
-                provider=sp.provider_id,
-                model_id=sp.model_id,
+                voice_id=eff_voice_id,
+                style=eff_style,
+                provider=eff_provider,
+                model_id=eff_model_id,
                 cache_key=ck,
                 audio_asset_path=str(cached_wav) if has_cache else None,
-                playback_rate=sp.speech_rate,
-                volume=sp.volume,
+                playback_rate=eff_rate,
+                volume=eff_vol,
                 generation_status="SKIPPED" if (not text.strip() or is_consecutive_dup) else ("CACHED" if has_cache else "PENDING"),
             )
             db.add(ds)
@@ -297,12 +333,15 @@ def sync_subtitles_to_dubbing(db: Session, dp: DubbingProject) -> List[DubbingSe
             time_changed = (ds.start_ms != start_ms or ds.end_ms != end_ms)
             content_changed = (
                 ds.translated_text != text
-                or ds.provider != sp.provider_id
-                or ds.model_id != sp.model_id
-                or ds.voice_id != sp.voice_id
-                or ds.style != sp.default_style
+                or ds.provider != eff_provider
+                or ds.model_id != eff_model_id
+                or ds.voice_id != eff_voice_id
+                or ds.style != eff_style
                 or ds.cache_key != ck
             )
+            if ds.translated_text != text and ds.prosody_json:
+                # Subtitle wording changed: clear stale prosody so it re-analyzes cleanly
+                ds.prosody_json = None
             ds.track_id = track.id
             ds.region_id = seg.region_id or "default"
             ds.segment_index = seg.segment_index
@@ -312,10 +351,10 @@ def sync_subtitles_to_dubbing(db: Session, dp: DubbingProject) -> List[DubbingSe
             ds.start_ms = start_ms
             ds.end_ms = end_ms
             ds.speaker_id = seg.speaker_id
-            ds.provider = sp.provider_id
-            ds.model_id = sp.model_id
-            ds.voice_id = sp.voice_id
-            ds.style = sp.default_style
+            ds.provider = eff_provider
+            ds.model_id = eff_model_id
+            ds.voice_id = eff_voice_id
+            ds.style = eff_style
             ds.cache_key = ck
 
             if not text.strip() or is_consecutive_dup:
@@ -419,6 +458,10 @@ def update_speaker_mapping(
         else:
             sp.voice_inconsistency_warning = None
 
+    if voice_changed or speaker_row_id:
+        total_speakers = db.scalars(select(DubbingSpeaker).where(DubbingSpeaker.dubbing_project_id == dp.id)).all()
+        if len(total_speakers) > 1 or sp.speaker_key != "default_speaker":
+            dp.mode = "multi_speaker"
     sync_subtitles_to_dubbing(db, dp)
     db.flush()
     return {
@@ -1165,6 +1208,7 @@ def serialize_dubbing_segment(seg: DubbingSegment) -> Dict[str, Any]:
         "error_message": seg.error_message,
         "rate_locked": seg.rate_locked,
         "has_audio": has_audio,
+        "prosody": parse_segment_prosody(seg.prosody_json, seg.translated_text),
     }
 
 
@@ -1217,6 +1261,15 @@ def build_dubbing_state_payload(db: Session, dp: DubbingProject) -> Dict[str, An
         "skipped": sum(1 for s in segments if s.generation_status == "SKIPPED"),
     }
 
+    has_real_dub_audio = counts["completed"] > 0 or any(
+        s.generation_status in {"COMPLETED", "SYNCED", "CACHED"}
+        and (
+            (s.synced_audio_path and Path(s.synced_audio_path).is_file())
+            or (s.audio_asset_path and Path(s.audio_asset_path).is_file())
+        )
+        for s in segments
+    )
+
     return {
         "dubbing_project": {
             "id": dp.id,
@@ -1234,8 +1287,10 @@ def build_dubbing_state_payload(db: Session, dp: DubbingProject) -> Dict[str, An
             "mix_settings": mix_settings,
             "separation_mode": dp.separation_mode,
             "separation_quality_note": dp.separation_quality_note,
+            "separated_stems_available": bool(dp.separated_bg_path and Path(dp.separated_bg_path).is_file()),
+            "expressive_mode": bool(mix_settings.get("expressive_mode", True)),
             "mixed_audio_path": dp.mixed_audio_path,
-            "mixed_audio_available": bool(dp.mixed_audio_path and Path(dp.mixed_audio_path).is_file()),
+            "mixed_audio_available": bool(has_real_dub_audio and dp.mixed_audio_path and Path(dp.mixed_audio_path).is_file()),
             "legacy_gemini_migrated": bool(dp.legacy_gemini_migrated),
         },
         "speakers": [serialize_speaker(sp) for sp in speakers],
