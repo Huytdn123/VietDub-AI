@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -469,6 +470,7 @@ def _run_ffmpeg_with_progress(
     if cancel_event and cancel_event.is_set():
         raise ExportCancelledError("Đã hủy xuất video theo yêu cầu.")
 
+    creationflags = 0x00004000 | 0x08000000 if os.name == "nt" else 0
     proc = subprocess.Popen(
         cmd,
         cwd=str(cwd.resolve()) if cwd else None,
@@ -477,6 +479,7 @@ def _run_ffmpeg_with_progress(
         text=True,
         encoding="utf-8",
         errors="replace",
+        creationflags=creationflags,
         shell=False,
     )
 

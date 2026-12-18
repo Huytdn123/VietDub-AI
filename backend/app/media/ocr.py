@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import ctypes
 import difflib
 import gc
 import logging
 import math
+import os
 import re
 import threading
 import time
 import unicodedata
+from collections import deque
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -155,6 +159,81 @@ def get_safe_process_ram_mb() -> float:
 
 _OCR_LOCK = threading.Lock()
 _RAPIDOCR_SINGLETON = None
+_CPU_COUNT = os.cpu_count() or 4
+# Use most CPU cores when the machine is idle (leaving 2 logical cores for instant OS/input wakeups)
+_OCR_THREADS = max(2, _CPU_COUNT - 2) if _CPU_COUNT >= 6 else max(2, _CPU_COUNT - 1)
+_CV2_THREADS = max(2, min(4, _CPU_COUNT // 4))
+_THREAD_PRIORITY_BELOW_NORMAL = -1
+_THREAD_PRIORITY_LOWEST = -2
+_USER_ACTIVE_WINDOW_SEC = 2.0
+_CV2_THREADS_CONFIGURED = False
+
+
+class _LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+
+def _user_idle_seconds() -> float:
+    """Return seconds since last keyboard/mouse input on Windows; large value on non-Windows."""
+    if os.name != "nt":
+        return 999.0
+    try:
+        lii = _LASTINPUTINFO()
+        lii.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+        if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
+            tick = ctypes.windll.kernel32.GetTickCount()
+            return ((tick - lii.dwTime) & 0xFFFFFFFF) / 1000.0
+    except Exception:
+        pass
+    return 999.0
+
+
+def _configure_opencv_threads() -> None:
+    global _CV2_THREADS_CONFIGURED
+    if _CV2_THREADS_CONFIGURED:
+        return
+    try:
+        cv2.setNumThreads(_CV2_THREADS)
+    except Exception:
+        pass
+    _CV2_THREADS_CONFIGURED = True
+
+
+@contextmanager
+def _adaptive_ocr_thread_priority():
+    """
+    Adaptive Windows scheduling for OCR threads:
+    - Idle (>= 2s without input): BELOW_NORMAL (-1), zero sleep -> uses full available CPU fast.
+    - Active (< 2s since keyboard/mouse/hotkey input): LOWEST (-2) + brief yield -> yields immediately to UI/Snipping Tool.
+    """
+    if os.name != "nt":
+        yield False
+        return
+    user_active = _user_idle_seconds() < _USER_ACTIVE_WINDOW_SEC
+    target_prio = _THREAD_PRIORITY_LOWEST if user_active else _THREAD_PRIORITY_BELOW_NORMAL
+    k32 = None
+    h_thread = None
+    prev_prio = None
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentThread.restype = ctypes.c_void_p
+        k32.GetThreadPriority.argtypes = [ctypes.c_void_p]
+        k32.GetThreadPriority.restype = ctypes.c_int
+        k32.SetThreadPriority.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        k32.SetThreadPriority.restype = ctypes.c_int
+        h_thread = k32.GetCurrentThread()
+        prev_prio = k32.GetThreadPriority(h_thread)
+        k32.SetThreadPriority(h_thread, target_prio)
+    except Exception:
+        prev_prio = None
+    try:
+        yield user_active
+    finally:
+        if k32 is not None and h_thread is not None and prev_prio is not None and prev_prio != 0x7FFFFFFF:
+            try:
+                k32.SetThreadPriority(h_thread, prev_prio)
+            except Exception:
+                pass
 _ALNUM_RE = re.compile(r"[\w\u00C0-\u1EF9\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 _CJK_GAP_RE = re.compile(
@@ -194,11 +273,42 @@ def _install_rapidocr_log_filter() -> None:
                 h.addFilter(flt)
 
 
+_ORT_SPIN_PATCHED = False
+
+
+def _disable_ort_spinning_once() -> None:
+    """Disable ONNX Runtime busy-spin loops so idle OCR threads stop burning CPU and causing OS micro-stutter."""
+    global _ORT_SPIN_PATCHED
+    if _ORT_SPIN_PATCHED:
+        return
+    try:
+        from rapidocr.inference_engine.onnxruntime.main import OrtInferSession
+
+        orig_init = OrtInferSession._init_sess_opts
+
+        @staticmethod  # type: ignore[misc]
+        def _patched_init_sess_opts(cfg):
+            sess_opt = orig_init(cfg)
+            try:
+                sess_opt.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                sess_opt.add_session_config_entry("session.inter_op.allow_spinning", "0")
+            except Exception:
+                pass
+            return sess_opt
+
+        OrtInferSession._init_sess_opts = _patched_init_sess_opts
+        _ORT_SPIN_PATCHED = True
+    except Exception:
+        pass
+
+
 def _get_rapidocr_engine():
     global _RAPIDOCR_SINGLETON
+    _configure_opencv_threads()
     with _OCR_LOCK:
         if _RAPIDOCR_SINGLETON is None:
             try:
+                _disable_ort_spinning_once()
                 from rapidocr import RapidOCR
 
                 _RAPIDOCR_SINGLETON = RapidOCR(
@@ -206,6 +316,8 @@ def _get_rapidocr_engine():
                         "Global.use_cls": False,
                         "Det.limit_type": "max",
                         "Det.limit_side_len": 960,
+                        "EngineConfig.onnxruntime.intra_op_num_threads": _OCR_THREADS,
+                        "EngineConfig.onnxruntime.inter_op_num_threads": 1,
                     }
                 )
                 _install_rapidocr_log_filter()
@@ -231,8 +343,12 @@ def _extract_ocr_items_with_boxes(engine, roi_bgr: np.ndarray) -> List[Tuple[Tup
     padded_bgr = cv2.copyMakeBorder(roi_bgr, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
 
     try:
-        with _OCR_LOCK:
-            result = engine(padded_bgr)
+        with _adaptive_ocr_thread_priority() as user_active:
+            with _OCR_LOCK:
+                result = engine(padded_bgr)
+        # Only yield when the user is actively interacting (typing, clicking, Win+Shift+S); zero sleep when idle
+        if user_active:
+            time.sleep(0.015)
     except Exception as exc:
         raise OcrImageProcessingError(f"Lỗi xử lý ảnh trong RapidOCR: {exc}") from exc
 
@@ -703,6 +819,7 @@ def detect_burned_in_subtitles_quick(
     if not video_path.is_file():
         return BurnedInProbeResult(has_burned_in_subtitles=False)
 
+    _configure_opencv_threads()
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         return BurnedInProbeResult(has_burned_in_subtitles=False)
@@ -1042,6 +1159,7 @@ def extract_burned_in_subtitles_ocr_with_report(
     if not video_path.is_file():
         raise OcrProcessingError(f"Không tìm thấy video để chạy OCR: {video_path.name}")
 
+    _configure_opencv_threads()
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise OcrProcessingError("OpenCV không thể mở file video để quét OCR.")
@@ -1219,6 +1337,8 @@ def extract_burned_in_subtitles_ocr_with_report(
         local_idx = 0
         next_sample_local_idx = 0
         backoff_mid_idx = -1
+        step_mid_idx = -1
+        recent_mid_frames: deque[Tuple[float, np.ndarray]] = deque(maxlen=4)
         last_t = scan_start
         debug_samples: List[Dict[str, Any]] = []
         last_progress_emit_t = 0.0
@@ -1379,6 +1499,16 @@ def extract_burned_in_subtitles_ocr_with_report(
                     )
             return built, max_rel_end
 
+        def _get_buffered_mid_frame(target_t: float, max_diff_sec: float = 0.28) -> Optional[np.ndarray]:
+            best_fr: Optional[np.ndarray] = None
+            best_diff = max_diff_sec
+            for bt, bfr in recent_mid_frames:
+                d = abs(bt - target_t)
+                if d <= best_diff:
+                    best_diff = d
+                    best_fr = bfr
+            return best_fr
+
         def _flush_active(end_t: float) -> None:
             nonlocal active_start, active_text, active_qbox, active_scores, active_box_patch, active_ubox, active_empty_streak, active_first_empty_t
             if active_start is not None and active_text:
@@ -1387,13 +1517,20 @@ def extract_burned_in_subtitles_ocr_with_report(
                 if 0.18 < (bound_end_t - active_last_seen_t) <= 1.2:
                     mid_off_t = round((active_last_seen_t + bound_end_t) / 2.0, 3)
                     try:
-                        cap.set(cv2.CAP_PROP_POS_MSEC, mid_off_t * 1000.0)
-                        ok_mo, mo_frame = cap.read()
-                        if ok_mo and mo_frame is not None:
+                        mo_frame = _get_buffered_mid_frame(mid_off_t)
+                        did_seek = False
+                        if mo_frame is None:
+                            did_seek = True
+                            cap.set(cv2.CAP_PROP_POS_MSEC, mid_off_t * 1000.0)
+                            ok_mo, mo_frame = cap.read()
+                            if not ok_mo:
+                                mo_frame = None
+                        if mo_frame is not None:
                             mo_txt, _mqb, _mub, _mrt, _msc, _mrj, _mrc, _merr = _run_ocr_on_frame(mo_frame)
                             if mo_txt and _is_same_or_partial_cue(active_text, mo_txt):
                                 seg_end = round((mid_off_t + bound_end_t) / 2.0, 3)
-                        cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame_est + local_idx + 1)
+                        if did_seek:
+                            cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame_est + local_idx + 1)
                     except Exception:
                         pass
                 seg_end = max(active_start + 0.25, min(bound_end_t, seg_end))
@@ -1415,18 +1552,24 @@ def extract_burned_in_subtitles_ocr_with_report(
             if local_idx < next_sample_local_idx:
                 if not cap.grab():
                     break
-                # Anti-miss midpoint pixel-diff probe during backoff so 0.3s cues are never skipped
-                if local_idx == backoff_mid_idx and prev_sig is not None and not active_text:
+                need_mid_buf = local_idx == step_mid_idx
+                need_bo_probe = local_idx == backoff_mid_idx and prev_sig is not None and not active_text
+                # Decode midpoint frame sequentially once to avoid costly backward H.264 re-seeks later
+                if need_mid_buf or need_bo_probe:
                     ok_m, mid_fr = cap.retrieve()
                     if ok_m and mid_fr is not None:
-                        mid_roi, _ = _crop_roi(mid_fr)
-                        m_sig, m_edge = _compute_roi_signature(mid_roi)
-                        if m_edge > 0.0005:
-                            m_abs = np.abs(m_sig.astype(np.int16) - prev_sig.astype(np.int16))
-                            if float(np.mean(m_abs > 22)) >= 0.004:
-                                current_interval_sec = base_interval
-                                next_sample_local_idx = local_idx
-                                continue
+                        if need_mid_buf:
+                            mid_est_t = round((start_frame_est + local_idx) / native_fps, 3)
+                            recent_mid_frames.append((mid_est_t, mid_fr))
+                        if need_bo_probe:
+                            mid_roi, _ = _crop_roi(mid_fr)
+                            m_sig, m_edge = _compute_roi_signature(mid_roi)
+                            if m_edge > 0.0005:
+                                m_abs = np.abs(m_sig.astype(np.int16) - prev_sig.astype(np.int16))
+                                if float(np.mean(m_abs > 22)) >= 0.004:
+                                    current_interval_sec = base_interval
+                                    next_sample_local_idx = local_idx
+                                    continue
                 local_idx += 1
                 continue
 
@@ -1566,9 +1709,15 @@ def extract_burned_in_subtitles_ocr_with_report(
                         if active_start is None and prev_checked_t is not None and (t_sec - prev_checked_t) >= min(0.40, float(preset["midpoint_min_gap"])):
                             mid_t = round((prev_checked_t + t_sec) / 2.0, 3)
                             try:
-                                cap.set(cv2.CAP_PROP_POS_MSEC, mid_t * 1000.0)
-                                ok_m, mid_frame = cap.read()
-                                if ok_m and mid_frame is not None:
+                                mid_frame = _get_buffered_mid_frame(mid_t)
+                                did_seek = False
+                                if mid_frame is None:
+                                    did_seek = True
+                                    cap.set(cv2.CAP_PROP_POS_MSEC, mid_t * 1000.0)
+                                    ok_m, mid_frame = cap.read()
+                                    if not ok_m:
+                                        mid_frame = None
+                                if mid_frame is not None:
                                     report.frames_sampled += 1
                                     report.frames_ocr_executed += 1
                                     m_txt, m_qb, _m_ub, _m_rt, m_sc, _m_rj, m_rc, _m_err = _run_ocr_on_frame(mid_frame)
@@ -1585,8 +1734,9 @@ def extract_burned_in_subtitles_ocr_with_report(
                                             raw_spans.append((mid_t, t_sec, m_txt, m_qb, list(m_sc)))
                                     else:
                                         report.frames_empty += 1
-                                # Restore decoder cursor cleanly back to current frame
-                                cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame_est + local_idx + 1)
+                                # Only restore decoder cursor when we actually had to seek backward
+                                if did_seek:
+                                    cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame_est + local_idx + 1)
                             except Exception:
                                 pass
 
@@ -1676,6 +1826,7 @@ def extract_burned_in_subtitles_ocr_with_report(
 
             step_dyn = max(1, int(round(native_fps * current_interval_sec)))
             next_sample_local_idx = local_idx + step_dyn
+            step_mid_idx = (local_idx + step_dyn // 2) if step_dyn >= 4 else -1
             backoff_mid_idx = (local_idx + step_dyn // 2) if (current_interval_sec > 0.55 and step_dyn >= 4) else -1
 
             now_wall = time.time()
