@@ -7,7 +7,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
-from app.database import init_db, session_scope
+from app.database import close_database_cleanly, init_db, session_scope
 from app.pipeline.dubbing_worker import dubbing_job_manager
 from app.pipeline.export_worker import export_job_manager
 from app.pipeline.worker import job_manager
@@ -34,6 +34,7 @@ async def lifespan(_app: FastAPI):
         purge_orphaned_project_storage(db, settings=settings)
     yield
     local_tts_manager.stop_worker()
+    close_database_cleanly()
 
 
 def create_app() -> FastAPI:

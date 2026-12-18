@@ -379,11 +379,16 @@ def purge_project_permanently(
                     if entry.name.startswith(project_id):
                         _track_delete(entry)
 
-        # Temporary working files keyed by project_id or export_job_id
+        # Temporary working files keyed by project_id, export_job_id, or dubbing_project_id
         if cfg.temp_dir.is_dir():
             export_prefixes = tuple(f"export_{eid}" for eid in export_ids)
+            dub_prefixes = tuple(f"{pfx}{dpid}" for dpid in dp_ids for pfx in ("dub_", "prosody_"))
             for entry in cfg.temp_dir.iterdir():
-                if (project_id in entry.name) or (export_prefixes and entry.name.startswith(export_prefixes)):
+                if (
+                    (project_id in entry.name)
+                    or (export_prefixes and entry.name.startswith(export_prefixes))
+                    or (dub_prefixes and entry.name.startswith(dub_prefixes))
+                ):
                     _track_delete(entry)
 
         # Subtitle/video exports saved directly under storage/exports for this project
@@ -443,6 +448,14 @@ def purge_orphaned_project_storage(
         active_stems.update(_project_export_stems(pname))
 
     active_job_ids: Set[str] = {str(jid) for jid in db.scalars(select(Job.id)).all()}
+    active_dp_ids: Set[str] = {
+        str(dpid)
+        for dpid in db.scalars(
+            select(DubbingProject.id).where(DubbingProject.project_id.in_(active_project_ids))
+            if active_project_ids
+            else select(DubbingProject.id).where(DubbingProject.id == "")
+        ).all()
+    }
     active_export_rows = db.execute(select(ExportJob.id, ExportJob.output_path)).all()
     active_export_ids: Set[str] = {str(eid) for eid, _ in active_export_rows}
     active_export_paths: Set[str] = set()
@@ -464,6 +477,8 @@ def purge_orphaned_project_storage(
         (SubtitleChangeHistory, SubtitleChangeHistory.project_id),
         (TranslationGlossary, TranslationGlossary.project_id),
         (ExportJob, ExportJob.project_id),
+        (DubbingJob, DubbingJob.project_id),
+        (DubbingProject, DubbingProject.project_id),
     ):
         stmt = delete(model_cls)
         if active_project_ids:
@@ -499,12 +514,13 @@ def purge_orphaned_project_storage(
         removed_files += cnt
         freed_bytes += sz
 
-    # UUID-named media folders belonging to deleted projects
-    if cfg.media_dir.is_dir():
-        for entry in cfg.media_dir.iterdir():
-            lead = _leading_uuid(entry.name)
-            if lead and lead not in active_project_ids:
-                _wipe(entry)
+    # UUID-named media & dubbing folders belonging to deleted projects
+    for proj_parent in (cfg.media_dir, cfg.dubbing_dir):
+        if proj_parent.is_dir():
+            for entry in proj_parent.iterdir():
+                lead = _leading_uuid(entry.name)
+                if lead and lead not in active_project_ids:
+                    _wipe(entry)
 
     # UUID-named chunk folders belonging to deleted jobs
     if cfg.chunks_dir.is_dir():
@@ -521,13 +537,18 @@ def purge_orphaned_project_storage(
                 if lead and lead not in active_project_ids:
                     _wipe(entry)
 
-    # Temp export files belonging to deleted export jobs/projects
+    # Temp export & dubbing files belonging to deleted export jobs / dubbing projects / projects
     if cfg.temp_dir.is_dir():
         for entry in cfg.temp_dir.iterdir():
             if entry.name.startswith("export_"):
                 rest = entry.name[len("export_") :]
                 lead = _leading_uuid(rest)
                 if lead and lead not in active_export_ids:
+                    _wipe(entry)
+            elif entry.name.startswith(("dub_", "prosody_")):
+                rest = entry.name.split("_", 1)[1] if "_" in entry.name else ""
+                lead = _leading_uuid(rest)
+                if lead and lead not in active_dp_ids:
                     _wipe(entry)
             else:
                 lead = _leading_uuid(entry.name)

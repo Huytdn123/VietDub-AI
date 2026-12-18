@@ -63,6 +63,18 @@ def reset_database_engine() -> None:
     _SessionLocal = None
 
 
+def close_database_cleanly() -> None:
+    """Checkpoint WAL into the main SQLite file and dispose pooled connections on shutdown."""
+    global _engine
+    if _engine is not None:
+        try:
+            with _engine.connect() as conn:
+                conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE);")
+        except Exception:
+            pass
+    reset_database_engine()
+
+
 def _ensure_column_migrations(engine: Engine) -> None:
     with engine.begin() as conn:
         media_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(media_files)").fetchall()}
