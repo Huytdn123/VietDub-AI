@@ -34,7 +34,7 @@ DEFAULT_MIX_SETTINGS: Dict[str, Any] = {
     "bg_volume": 1.0,
     "sfx_volume": 1.0,
     "ducking_enabled": True,
-    "ducking_db": -10.0,
+    "ducking_db": -6.0,
     "ducking_attack_ms": 80,
     "ducking_release_ms": 220,
     "limiter_enabled": True,

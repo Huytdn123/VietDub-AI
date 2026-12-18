@@ -656,7 +656,7 @@ def mix_dubbing_audio(
             else:
                 vocal_filter = "equalizer=f=1200:t=q:w=1.2:g=-14,"
 
-    ratio = max(2.0, min(16.0, abs(ducking_db) / 2.2))
+    ratio = max(1.5, min(16.0, abs(ducking_db) / 2.2))
 
     if ducking_enabled and source_mode != "separate_stem":
         filter_complex = (
@@ -664,7 +664,7 @@ def mix_dubbing_audio(
             f"{vocal_filter}volume={effective_bg:.3f}[bg_raw];"
             f"[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
             f"volume={tts_vol:.3f},asplit=2[tts_sc][tts_mix];"
-            f"[bg_raw][tts_sc]sidechaincompress=threshold=0.015:ratio={ratio:.2f}:attack={attack_ms}:release={release_ms}[bg_ducked];"
+            f"[bg_raw][tts_sc]sidechaincompress=threshold=0.045:ratio={ratio:.2f}:attack={attack_ms}:release={release_ms}[bg_ducked];"
             f"[bg_ducked][tts_mix]amix=inputs=2:duration=longest:normalize=0"
             f"{limiter_chain}[out]"
         )
