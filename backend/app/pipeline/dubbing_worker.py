@@ -609,7 +609,6 @@ class DubbingJobManager:
             )
 
             cache_wav = proj_paths["cache"] / f"{cache_key}.wav"
-            seg_raw_wav = proj_paths["segments"] / f"raw_{seg_id}.wav"
             synced_wav = proj_paths["segments"] / f"synced_{seg_id}.wav"
 
             used_cache = (not force_regen) and cache_wav.is_file() and cache_wav.stat().st_size > 44
@@ -617,7 +616,6 @@ class DubbingJobManager:
             synth_err: Optional[str] = None
 
             if used_cache:
-                shutil.copyfile(str(cache_wav), str(seg_raw_wav))
                 synth_ok = True
             else:
                 try:
@@ -638,7 +636,6 @@ class DubbingJobManager:
                         },
                     )
                     if res.ok and cache_wav.is_file():
-                        shutil.copyfile(str(cache_wav), str(seg_raw_wav))
                         synth_ok = True
                     else:
                         synth_err = res.error.message if res.error else "Local TTS tổng hợp thất bại."
@@ -684,7 +681,7 @@ class DubbingJobManager:
             try:
                 eff_req_rate = max(0.75, min(1.5, playback_rate * delivery_rate))
                 sync_meta = sync_segment_audio(
-                    seg_raw_wav,
+                    cache_wav,
                     synced_wav,
                     start_ms=start_ms,
                     end_ms=end_ms,
@@ -842,26 +839,32 @@ class DubbingJobManager:
                     )
 
         dialogue_wav = proj_paths["exports"] / "dialogue_track.wav"
-        mixed_wav = proj_paths["exports"] / "mixed_preview.wav"
-        build_dialogue_track_wav(
-            items,
-            dialogue_wav,
-            total_duration_ms=total_ms,
-            temp_dir=settings.temp_dir / f"dub_{dp_id}",
-        )
-        mix_dubbing_audio(
-            source_video_path=src_video,
-            dialogue_wav=dialogue_wav,
-            mixed_out_wav=mixed_wav,
-            mix_settings=mix_cfg,
-            total_duration_ms=total_ms,
-            instrumental_wav_path=inst_stem,
-        )
+        mixed_m4a = proj_paths["exports"] / "mixed_preview.m4a"
+        legacy_mixed_wav = proj_paths["exports"] / "mixed_preview.wav"
+        try:
+            build_dialogue_track_wav(
+                items,
+                dialogue_wav,
+                total_duration_ms=total_ms,
+                temp_dir=settings.temp_dir / f"dub_{dp_id}",
+            )
+            mix_dubbing_audio(
+                source_video_path=src_video,
+                dialogue_wav=dialogue_wav,
+                mixed_out_wav=mixed_m4a,
+                mix_settings=mix_cfg,
+                total_duration_ms=total_ms,
+                instrumental_wav_path=inst_stem,
+            )
+        finally:
+            # Drop heavy temporary PCM16 dialogue track once mixed into compact AAC 192kbps M4A
+            dialogue_wav.unlink(missing_ok=True)
+        legacy_mixed_wav.unlink(missing_ok=True)
         with session_scope() as db:
             dp = db.get(DubbingProject, dp_id)
             if dp:
-                dp.mixed_audio_path = str(mixed_wav)
-        return mixed_wav
+                dp.mixed_audio_path = str(mixed_m4a)
+        return mixed_m4a
 
 
 dubbing_job_manager = DubbingJobManager()

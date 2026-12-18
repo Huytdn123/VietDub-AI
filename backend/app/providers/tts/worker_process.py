@@ -21,9 +21,65 @@ import sys
 import threading
 import time
 import wave
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+
+class _LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+
+def _user_idle_seconds() -> float:
+    if os.name != "nt":
+        return 999.0
+    try:
+        lii = _LASTINPUTINFO()
+        lii.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+        if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
+            tick = ctypes.windll.kernel32.GetTickCount()
+            return ((tick - lii.dwTime) & 0xFFFFFFFF) / 1000.0
+    except Exception:
+        pass
+    return 999.0
+
+
+@contextmanager
+def _adaptive_worker_thread_priority():
+    """
+    Keep UVR/TTS responsive on Windows laptops:
+    - Idle (>= 2s): BELOW_NORMAL (-1), zero sleep.
+    - Active (< 2s): LOWEST (-2) + brief yield so UI/Snipping Tool preempt immediately.
+    """
+    if os.name != "nt":
+        yield False
+        return
+    user_active = _user_idle_seconds() < 2.0
+    target_prio = -2 if user_active else -1
+    k32 = None
+    h_thread = None
+    prev_prio = None
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentThread.restype = wintypes.HANDLE
+        k32.GetThreadPriority.argtypes = [wintypes.HANDLE]
+        k32.GetThreadPriority.restype = ctypes.c_int
+        k32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+        k32.SetThreadPriority.restype = wintypes.BOOL
+        h_thread = k32.GetCurrentThread()
+        prev_prio = k32.GetThreadPriority(h_thread)
+        k32.SetThreadPriority(h_thread, target_prio)
+    except Exception:
+        prev_prio = None
+    try:
+        yield user_active
+    finally:
+        if k32 is not None and h_thread is not None and prev_prio is not None and prev_prio != 0x7FFFFFFF:
+            try:
+                k32.SetThreadPriority(h_thread, prev_prio)
+            except Exception:
+                pass
 
 
 class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
@@ -173,6 +229,11 @@ def _uvr_separate_audio(
     sess_opts = ort.SessionOptions()
     sess_opts.intra_op_num_threads = max(1, min(8, int(threads)))
     sess_opts.inter_op_num_threads = 1
+    try:
+        sess_opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        sess_opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
+    except Exception:
+        pass
     sess = ort.InferenceSession(str(model_path), sess_options=sess_opts, providers=["CPUExecutionProvider"])
     input_name = sess.get_inputs()[0].name
 
@@ -195,17 +256,20 @@ def _uvr_separate_audio(
             spec_t = np.transpose(spec, (0, 2, 1))
             inp = np.concatenate([spec_t.real, spec_t.imag], axis=0)[None].astype(np.float32)
 
-            out = sess.run(None, {input_name: inp})[0][0]
+            with _adaptive_worker_thread_priority() as user_active:
+                out = sess.run(None, {input_name: inp})[0][0]
+            if user_active:
+                time.sleep(0.015)
             comp = out[0:2] + 1j * out[2:4]
             full_spec = np.zeros((2, n_fft // 2 + 1, dim_t), dtype=np.complex64)
             full_spec[:, :dim_f, :] = comp * compensate
             rec_frames = np.fft.irfft(np.transpose(full_spec, (0, 2, 1)), n=n_fft, axis=-1)
 
+            weighted = rec_frames * win
             y = np.zeros(seg.shape, dtype=np.float32)
-            for ch in range(2):
-                for fi in range(dim_t):
-                    s = fi * hop
-                    y[ch, s : s + n_fft] += rec_frames[ch, fi] * win
+            for fi in range(dim_t):
+                s = fi * hop
+                y[:, s : s + n_fft] += weighted[:, fi, :]
             y[:, valid_wsum] /= wsum_template[valid_wsum]
 
             inst_chunk = y[:, seg_pad:-seg_pad]
@@ -559,15 +623,18 @@ def _build_handler(holder: _EngineHolder, auth_token: str, server_ref: Dict[str,
                             else:
                                 voice_arg = str(voice_id or "Hải Đăng")
 
-                            wav = inst.infer(
-                                text,
-                                voice=voice_arg,
-                                ref_audio=ref_arg,
-                                temperature=temperature,
-                                top_k=top_k,
-                                top_p=top_p,
-                                apply_watermark=False,
-                            )
+                            with _adaptive_worker_thread_priority() as user_active:
+                                wav = inst.infer(
+                                    text,
+                                    voice=voice_arg,
+                                    ref_audio=ref_arg,
+                                    temperature=temperature,
+                                    top_k=top_k,
+                                    top_p=top_p,
+                                    apply_watermark=False,
+                                )
+                            if user_active:
+                                time.sleep(0.015)
                             inst.save(wav, str(tmp_out))
 
                         os.replace(str(tmp_out), str(out_path))

@@ -5,11 +5,40 @@ import json
 import os
 import shutil
 import subprocess
+import wave
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
+
 from app.config import get_ffmpeg_path, get_ffprobe_path, get_settings
 from app.media.ffmpeg import MediaProcessingError, probe_media
+
+_WIN_BG_FLAGS = 0x00004000 | 0x08000000 if os.name == "nt" else 0
+
+
+def _read_wav_header_fast(audio_path: Path) -> Optional[Dict[str, Any]]:
+    """Read PCM WAV metadata in ~0.05ms using stdlib wave (avoids spawning ffprobe.exe on Windows)."""
+    if audio_path.suffix.lower() != ".wav":
+        return None
+    try:
+        with wave.open(str(audio_path), "rb") as wf:
+            n_channels = int(wf.getnchannels())
+            sampwidth = int(wf.getsampwidth())
+            sr = int(wf.getframerate())
+            n_frames = int(wf.getnframes())
+            if sr <= 0 or n_channels <= 0:
+                return None
+            dur_ms = max(1, int(round((n_frames / float(sr)) * 1000.0)))
+            return {
+                "duration_ms": dur_ms,
+                "sample_rate": sr,
+                "channels": n_channels,
+                "sampwidth": sampwidth,
+                "n_frames": n_frames,
+            }
+    except Exception:
+        return None
 
 
 def _require_ffmpeg() -> str:
@@ -27,10 +56,17 @@ def _require_ffprobe() -> str:
 
 
 def measure_audio_info(audio_path: Path) -> Dict[str, Any]:
-    """Measure exact duration_ms, sample_rate, and channels using ffprobe."""
-    ffprobe = _require_ffprobe()
+    """Measure exact duration_ms, sample_rate, and channels (fast stdlib wave for WAV, ffprobe fallback)."""
     if not audio_path.is_file():
         raise MediaProcessingError(f"Không tìm thấy file âm thanh: {audio_path}")
+    fast = _read_wav_header_fast(audio_path)
+    if fast is not None:
+        return {
+            "duration_ms": fast["duration_ms"],
+            "sample_rate": fast["sample_rate"],
+            "channels": fast["channels"],
+        }
+    ffprobe = _require_ffprobe()
     cmd = [
         ffprobe,
         "-v",
@@ -41,7 +77,16 @@ def measure_audio_info(audio_path: Path) -> Dict[str, Any]:
         "-show_streams",
         str(audio_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, shell=False)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        creationflags=_WIN_BG_FLAGS,
+        shell=False,
+    )
     if proc.returncode != 0:
         raise MediaProcessingError(f"FFprobe lỗi đọc audio {audio_path.name}: {proc.stderr[-300:]}")
     data = json.loads(proc.stdout or "{}")
@@ -110,7 +155,16 @@ def time_stretch_wav(
             "pcm_s16le",
             str(dst_wav),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, shell=False)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+            creationflags=_WIN_BG_FLAGS,
+            shell=False,
+        )
         if proc.returncode == 0 and dst_wav.is_file() and dst_wav.stat().st_size > 44:
             return dst_wav
 
@@ -149,24 +203,38 @@ def sync_segment_audio(
     if abs(rate - 1.0) >= 0.015 or abs(pitch_semitones) >= 0.08:
         time_stretch_wav(raw_wav, synced_wav, rate, pitch_semitones=pitch_semitones)
     else:
-        # Normalize cleanly to 48kHz mono PCM for mixing consistency
-        ffmpeg = _require_ffmpeg()
-        cmd = [
-            ffmpeg,
-            "-y",
-            "-i",
-            str(raw_wav),
-            "-ar",
-            "48000",
-            "-ac",
-            "1",
-            "-c:a",
-            "pcm_s16le",
-            str(synced_wav),
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, shell=False)
-        if proc.returncode != 0 or not synced_wav.is_file():
-            shutil.copyfile(str(raw_wav), str(synced_wav))
+        raw_hdr = _read_wav_header_fast(raw_wav)
+        if raw_hdr and raw_hdr["sample_rate"] == 48000 and raw_hdr["channels"] == 1 and raw_hdr["sampwidth"] == 2:
+            if raw_wav.resolve() != synced_wav.resolve():
+                shutil.copyfile(str(raw_wav), str(synced_wav))
+        else:
+            # Normalize cleanly to 48kHz mono PCM for mixing consistency
+            ffmpeg = _require_ffmpeg()
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-i",
+                str(raw_wav),
+                "-ar",
+                "48000",
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                str(synced_wav),
+            ]
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                creationflags=_WIN_BG_FLAGS,
+                shell=False,
+            )
+            if proc.returncode != 0 or not synced_wav.is_file():
+                shutil.copyfile(str(raw_wav), str(synced_wav))
 
     synced_info = measure_audio_info(synced_wav)
     synced_dur_ms = int(synced_info["duration_ms"])
@@ -244,10 +312,111 @@ def _mix_segment_batch(
         "pcm_s16le",
         str(out_wav),
     ])
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, shell=False)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+        creationflags=_WIN_BG_FLAGS,
+        shell=False,
+    )
     if proc.returncode != 0 or not out_wav.is_file():
         raise MediaProcessingError(f"Không thể ghép track giọng lồng tiếng: {proc.stderr[-500:]}")
     return out_wav
+
+
+def _build_dialogue_track_numpy(
+    valid: List[Dict[str, Any]],
+    dialogue_wav: Path,
+    total_duration_ms: int,
+) -> bool:
+    """
+    Stream-mix arbitrary numbers of 48kHz PCM16 WAV segments directly into one stereo 48kHz PCM16 WAV
+    using bounded 10s NumPy windows (~4 MB peak RAM, zero intermediate stem files, zero FFmpeg spawns).
+    Returns False cleanly if any segment is non-48kHz/non-PCM16 so caller can fall back to FFmpeg.
+    """
+    target_sr = 48000
+    segments_meta: List[Tuple[Path, int, int, int, float]] = []  # (path, start_f, end_f, ch, vol)
+    for item in valid:
+        p = Path(item["path"])
+        hdr = _read_wav_header_fast(p)
+        if hdr is None or hdr["sample_rate"] != target_sr or hdr["sampwidth"] != 2 or hdr["channels"] not in (1, 2):
+            return False
+        start_f = max(0, int(round(int(item["start_ms"]) * (target_sr / 1000.0))))
+        n_f = int(hdr["n_frames"])
+        if n_f <= 0:
+            continue
+        vol = max(0.0, min(3.0, float(item.get("volume", 1.0))))
+        segments_meta.append((p, start_f, start_f + n_f, int(hdr["channels"]), vol))
+
+    total_frames = max(target_sr // 2, int(round(max(500, total_duration_ms) * (target_sr / 1000.0))))
+    if segments_meta:
+        total_frames = max(total_frames, max(x[2] for x in segments_meta))
+
+    segments_meta.sort(key=lambda x: x[1])
+    chunk_frames = target_sr * 10  # 10s windows (~3.8 MB stereo float32)
+    tmp_out = dialogue_wav.with_suffix(".tmp.wav")
+
+    # Pre-bucket segments into windows they overlap so inner loop stays O(N)
+    num_chunks = (total_frames + chunk_frames - 1) // chunk_frames
+    buckets: List[List[Tuple[Path, int, int, int, float]]] = [[] for _ in range(num_chunks)]
+    for meta in segments_meta:
+        c0 = max(0, meta[1] // chunk_frames)
+        c1 = min(num_chunks - 1, (meta[2] - 1) // chunk_frames)
+        for ci in range(c0, c1 + 1):
+            buckets[ci].append(meta)
+
+    try:
+        with wave.open(str(tmp_out), "wb") as out_wf:
+            out_wf.setnchannels(2)
+            out_wf.setsampwidth(2)
+            out_wf.setframerate(target_sr)
+            for ci in range(num_chunks):
+                win_start = ci * chunk_frames
+                win_end = min(total_frames, win_start + chunk_frames)
+                win_len = win_end - win_start
+                b_items = buckets[ci]
+                if not b_items:
+                    out_wf.writeframes(np.zeros(win_len * 2, dtype=np.int16).tobytes())
+                    continue
+                buf = np.zeros((win_len, 2), dtype=np.float32)
+                for p, s_f, e_f, ch, vol in b_items:
+                    if vol <= 0.0:
+                        continue
+                    ov_s = max(win_start, s_f)
+                    ov_e = min(win_end, e_f)
+                    if ov_e <= ov_s:
+                        continue
+                    seg_off = ov_s - s_f
+                    read_n = ov_e - ov_s
+                    with wave.open(str(p), "rb") as in_wf:
+                        if seg_off > 0:
+                            in_wf.setpos(seg_off)
+                        raw_bytes = in_wf.readframes(read_n)
+                    if not raw_bytes:
+                        continue
+                    arr = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) * (vol / 32768.0)
+                    actual_n = arr.size // ch
+                    if actual_n <= 0:
+                        continue
+                    dst_s = ov_s - win_start
+                    dst_e = dst_s + actual_n
+                    if ch == 1:
+                        # Match FFmpeg aformat=channel_layouts=stereo equal-power pan law (-3.01 dB per channel)
+                        mono_stereo = arr[:actual_n] * 0.70710678
+                        buf[dst_s:dst_e, 0] += mono_stereo
+                        buf[dst_s:dst_e, 1] += mono_stereo
+                    else:
+                        buf[dst_s:dst_e, :] += arr[: actual_n * 2].reshape(actual_n, 2)
+                pcm = (np.clip(buf, -1.0, 1.0) * 32767.0).astype(np.int16)
+                out_wf.writeframes(pcm.tobytes())
+        os.replace(str(tmp_out), str(dialogue_wav))
+        return True
+    except Exception:
+        tmp_out.unlink(missing_ok=True)
+        return False
 
 
 def build_dialogue_track_wav(
@@ -259,11 +428,11 @@ def build_dialogue_track_wav(
 ) -> Path:
     """Assemble arbitrarily many dubbed segments into one stereo 48kHz dialogue WAV safely."""
     valid = [x for x in items if Path(x["path"]).is_file()]
-    ffmpeg = _require_ffmpeg()
     dialogue_wav.parent.mkdir(parents=True, exist_ok=True)
     dur_sec = max(0.5, total_duration_ms / 1000.0)
 
     if not valid:
+        ffmpeg = _require_ffmpeg()
         cmd = [
             ffmpeg,
             "-y",
@@ -281,9 +450,14 @@ def build_dialogue_track_wav(
             "pcm_s16le",
             str(dialogue_wav),
         ]
-        subprocess.run(cmd, check=True, capture_output=True, timeout=60, shell=False)
+        subprocess.run(cmd, check=True, capture_output=True, timeout=60, creationflags=_WIN_BG_FLAGS, shell=False)
         return dialogue_wav
 
+    # Fast zero-temp-file windowed NumPy mixer (falls back to FFmpeg only for non-48kHz/non-PCM16 inputs)
+    if _build_dialogue_track_numpy(valid, dialogue_wav, total_duration_ms):
+        return dialogue_wav
+
+    ffmpeg = _require_ffmpeg()
     batch_size = 18
     if len(valid) <= batch_size:
         return _mix_segment_batch(valid, dialogue_wav, total_duration_ms)
@@ -313,7 +487,16 @@ def build_dialogue_track_wav(
             "pcm_s16le",
             str(dialogue_wav),
         ])
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, shell=False)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+            creationflags=_WIN_BG_FLAGS,
+            shell=False,
+        )
         if proc.returncode != 0 or not dialogue_wav.is_file():
             raise MediaProcessingError(f"Không thể tổng hợp dialogue track: {proc.stderr[-500:]}")
         return dialogue_wav
@@ -349,7 +532,16 @@ def extract_audio_for_separation(
         "pcm_s16le",
         str(tmp_out),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, shell=False)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+        creationflags=_WIN_BG_FLAGS,
+        shell=False,
+    )
     if proc.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size <= 44:
         raise MediaProcessingError(f"Không thể trích audio nguồn để tách giọng gốc: {proc.stderr[-400:]}")
     os.replace(str(tmp_out), str(output_wav))
@@ -374,7 +566,9 @@ def mix_dubbing_audio(
     mixed_out_wav.parent.mkdir(parents=True, exist_ok=True)
 
     source_mode = str(mix_settings.get("source_mode") or "vocal_removed_bg")
-    tts_vol = max(0.0, min(3.0, float(mix_settings.get("tts_volume", 1.0))))
+    # Internal calibration so 100% (1.0) dialogue cuts clearly above music/SFX beds without clipping
+    dialogue_gain_boost = 1.65
+    tts_vol = max(0.0, min(4.95, float(mix_settings.get("tts_volume", 1.0)) * dialogue_gain_boost))
     bg_vol = max(0.0, min(2.0, float(mix_settings.get("bg_volume", 0.8))))
     sfx_vol = max(0.0, min(2.0, float(mix_settings.get("sfx_volume", 0.8))))
     # Blend music/SFX bed control faithfully against original background bed
@@ -411,6 +605,12 @@ def mix_dubbing_audio(
             has_src_audio = False
 
     limiter_chain = ",alimiter=limit=0.95:attack=5:release=50" if limiter_enabled else ""
+    out_is_m4a = mixed_out_wav.suffix.lower() == ".m4a"
+    out_codec_args = (
+        ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+        if out_is_m4a
+        else ["-c:a", "pcm_s16le"]
+    )
 
     if not has_src_audio:
         cmd = [
@@ -424,11 +624,19 @@ def mix_dubbing_audio(
             "48000",
             "-ac",
             "2",
-            "-c:a",
-            "pcm_s16le",
+            *out_codec_args,
             str(mixed_out_wav),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, shell=False)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+            creationflags=_WIN_BG_FLAGS,
+            shell=False,
+        )
         if proc.returncode != 0 or not mixed_out_wav.is_file():
             raise MediaProcessingError(f"Không thể xử lý audio lồng tiếng: {proc.stderr[-500:]}")
         return mixed_out_wav
@@ -485,11 +693,19 @@ def mix_dubbing_audio(
         "48000",
         "-ac",
         "2",
-        "-c:a",
-        "pcm_s16le",
+        *out_codec_args,
         str(mixed_out_wav),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600, shell=False)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=600,
+        creationflags=_WIN_BG_FLAGS,
+        shell=False,
+    )
     if proc.returncode != 0 or not mixed_out_wav.is_file():
         raise MediaProcessingError(f"FFmpeg trộn audio lồng tiếng thất bại: {proc.stderr[-500:]}")
     return mixed_out_wav
@@ -499,10 +715,14 @@ def export_dubbed_audio_file(mixed_wav: Path, output_path: Path, fmt: str = "wav
     ffmpeg = _require_ffmpeg()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     ext = fmt.lower().lstrip(".")
-    if ext == "wav":
-        shutil.copyfile(str(mixed_wav), str(output_path))
+    src_ext = mixed_wav.suffix.lower().lstrip(".")
+    if ext == src_ext and ext in {"wav", "m4a"}:
+        if mixed_wav.resolve() != output_path.resolve():
+            shutil.copyfile(str(mixed_wav), str(output_path))
         return output_path
-    if ext == "m4a":
+    if ext == "wav":
+        c_args = ["-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le"]
+    elif ext == "m4a":
         c_args = ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
     elif ext == "mp3":
         c_args = ["-c:a", "libmp3lame", "-b:a", "192k"]
@@ -510,7 +730,16 @@ def export_dubbed_audio_file(mixed_wav: Path, output_path: Path, fmt: str = "wav
         raise MediaProcessingError(f"Định dạng audio export '{fmt}' không được hỗ trợ (hỗ trợ WAV/M4A/MP3).")
 
     cmd = [ffmpeg, "-y", "-i", str(mixed_wav), "-vn", *c_args, str(output_path)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, shell=False)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+        creationflags=_WIN_BG_FLAGS,
+        shell=False,
+    )
     if proc.returncode != 0 or not output_path.is_file():
         raise MediaProcessingError(f"Xuất audio {ext.upper()} thất bại: {proc.stderr[-400:]}")
     return output_path
@@ -550,12 +779,14 @@ def export_dubbed_video_mp4(
     if include_orig:
         cmd.extend(["-map", "0:a:0"])
 
+    a0_codec_args = (
+        ["-c:a:0", "copy"]
+        if mixed_wav.suffix.lower() == ".m4a"
+        else ["-c:a:0", "aac", "-b:a:0", "192k"]
+    )
     cmd.extend([
         *v_codec_args,
-        "-c:a:0",
-        "aac",
-        "-b:a:0",
-        "192k",
+        *a0_codec_args,
         "-metadata:s:a:0",
         "language=vie",
         "-metadata:s:a:0",
@@ -576,7 +807,16 @@ def export_dubbed_video_mp4(
         ])
 
     cmd.extend(["-movflags", "+faststart", "-shortest", str(output_path.resolve())])
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900, shell=False)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=900,
+        creationflags=_WIN_BG_FLAGS,
+        shell=False,
+    )
     if proc.returncode != 0 or not output_path.is_file():
         output_path.unlink(missing_ok=True)
         raise MediaProcessingError(f"Xuất MP4 lồng tiếng thất bại: {proc.stderr[-600:]}")

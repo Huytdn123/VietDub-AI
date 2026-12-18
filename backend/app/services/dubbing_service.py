@@ -31,8 +31,8 @@ DEFAULT_MIX_SETTINGS: Dict[str, Any] = {
     "source_mode": "vocal_removed_bg",
     "selected_audio_stream": 0,
     "tts_volume": 1.0,
-    "bg_volume": 0.80,
-    "sfx_volume": 0.80,
+    "bg_volume": 1.0,
+    "sfx_volume": 1.0,
     "ducking_enabled": True,
     "ducking_db": -10.0,
     "ducking_attack_ms": 80,
@@ -108,11 +108,54 @@ def _default_voice_for_provider(provider_id: str) -> str:
     return "Hải Đăng"
 
 
+_SYNC_FP_LOCK = __import__("threading").Lock()
+_LAST_SYNC_FINGERPRINTS: Dict[str, tuple] = {}
+
+
+def _compute_sync_fingerprint(db: Session, dp: DubbingProject) -> tuple:
+    from sqlalchemy import func
+
+    track_id = dp.track_id
+    if not track_id:
+        tr = db.scalar(select(SubtitleTrack.id).where(SubtitleTrack.project_id == dp.project_id, SubtitleTrack.is_active.is_(True)))
+        if not tr:
+            tr = db.scalar(select(SubtitleTrack.id).where(SubtitleTrack.project_id == dp.project_id))
+        track_id = tr
+    if track_id:
+        seg_agg = db.execute(
+            select(
+                func.count(SubtitleSegment.id),
+                func.max(SubtitleSegment.updated_at),
+                func.coalesce(func.sum(func.length(SubtitleSegment.original_text) + func.length(SubtitleSegment.translated_text)), 0),
+                func.coalesce(func.sum(SubtitleSegment.start_seconds + SubtitleSegment.end_seconds), 0.0),
+            ).where(SubtitleSegment.track_id == track_id)
+        ).one()
+    else:
+        seg_agg = (0, None, 0, 0.0)
+    dub_cnt = db.scalar(select(func.count(DubbingSegment.id)).where(DubbingSegment.dubbing_project_id == dp.id)) or 0
+    return (
+        track_id,
+        int(seg_agg[0] or 0),
+        str(seg_agg[1] or ""),
+        int(seg_agg[2] or 0),
+        round(float(seg_agg[3] or 0.0), 3),
+        int(dub_cnt),
+        dp.mode,
+        dp.provider,
+        dp.model_id,
+        dp.default_voice_id,
+        dp.default_style,
+        round(float(dp.default_speech_rate or 1.0), 3),
+        dp.mix_settings_json,
+    )
+
+
 def ensure_dubbing_project(
     db: Session,
     project_id: str,
     *,
     track_id: Optional[str] = None,
+    skip_sync_if_unchanged: bool = False,
 ) -> DubbingProject:
     project = db.get(Project, project_id)
     if not project:
@@ -174,6 +217,12 @@ def ensure_dubbing_project(
             dp.legacy_gemini_migrated = True
         if track_id and dp.track_id != track_id:
             dp.track_id = track_id
+
+    if skip_sync_if_unchanged:
+        fp = _compute_sync_fingerprint(db, dp)
+        with _SYNC_FP_LOCK:
+            if _LAST_SYNC_FINGERPRINTS.get(dp.id) == fp:
+                return dp
 
     sync_subtitles_to_dubbing(db, dp)
     return dp
@@ -384,6 +433,12 @@ def sync_subtitles_to_dubbing(db: Session, dp: DubbingProject) -> List[DubbingSe
             db.delete(old_ds)
 
     db.flush()
+    try:
+        fp = _compute_sync_fingerprint(db, dp)
+        with _SYNC_FP_LOCK:
+            _LAST_SYNC_FINGERPRINTS[dp.id] = fp
+    except Exception:
+        pass
     return synced_list
 
 

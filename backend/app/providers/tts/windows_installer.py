@@ -9,10 +9,28 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.config import get_settings
+
+_CACHE_LOCK = threading.Lock()
+_PKG_CACHE: Tuple[float, Dict[str, bool]] | None = None
+_MODEL_CACHED_CACHE: Dict[Tuple[str, str, str], Tuple[float, bool]] = {}
+_CACHE_SIZE_CACHE: Dict[Tuple[str, str], Tuple[float, float]] = {}
+_PKG_CACHE_TTL_S = 60.0
+_MODEL_CACHE_TTL_S = 30.0
+
+
+def invalidate_tts_env_cache() -> None:
+    """Clear cached package probe & HuggingFace model cache metadata."""
+    global _PKG_CACHE
+    with _CACHE_LOCK:
+        _PKG_CACHE = None
+        _MODEL_CACHED_CACHE.clear()
+        _CACHE_SIZE_CACHE.clear()
 
 _TORCH_FREE_BASE_DEPS = [
     "numpy>=1.26.0",
@@ -96,16 +114,26 @@ def get_tts_venv_python() -> Optional[Path]:
     return None
 
 
-def probe_tts_packages() -> Dict[str, bool]:
+def probe_tts_packages(*, force_refresh: bool = False) -> Dict[str, bool]:
+    global _PKG_CACHE
+    now = time.monotonic()
+    if not force_refresh:
+        with _CACHE_LOCK:
+            if _PKG_CACHE is not None and (now - _PKG_CACHE[0]) < _PKG_CACHE_TTL_S:
+                return dict(_PKG_CACHE[1])
+
     venv_py = get_tts_venv_python()
     if venv_py is None:
-        return {
+        result = {
             "venv_ready": False,
             "onnxruntime": False,
             "vieneu": False,
             "sea_g2p": False,
             "soundfile": False,
         }
+        with _CACHE_LOCK:
+            _PKG_CACHE = (now, dict(result))
+        return result
     cmd = [
         str(venv_py),
         "-c",
@@ -119,7 +147,10 @@ def probe_tts_packages() -> Dict[str, bool]:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, shell=False)
         if proc.returncode == 0 and proc.stdout.strip():
             data = json.loads(proc.stdout.strip().splitlines()[-1])
-            return {"venv_ready": True, **data}
+            result = {"venv_ready": True, **data}
+            with _CACHE_LOCK:
+                _PKG_CACHE = (now, dict(result))
+            return result
     except Exception:
         pass
     return {
@@ -146,35 +177,57 @@ def _repo_cache_size_mb(cache_root: Path, repo_ids: List[str]) -> float:
     return round(total_bytes / (1024 * 1024), 1)
 
 
-def is_engine_model_cached(engine_id: str, cache_root: Path, precision: str = "int8") -> bool:
+def is_engine_model_cached(engine_id: str, cache_root: Path, precision: str = "int8", *, force_refresh: bool = False) -> bool:
+    key = (engine_id, str(cache_root.resolve()), precision)
+    now = time.monotonic()
+    if not force_refresh:
+        with _CACHE_LOCK:
+            hit = _MODEL_CACHED_CACHE.get(key)
+            if hit is not None and (now - hit[0]) < _MODEL_CACHE_TTL_S:
+                return hit[1]
+    cached = False
     hub_dir = cache_root / "hub"
     if engine_id == "vieneu":
         sub = "onnx_int8" if precision == "int8" else "onnx_update"
         repo_dir = hub_dir / "models--pnnbao-ump--VieNeu-TTS-v3-Turbo" / "snapshots"
-        if not repo_dir.is_dir():
-            return False
-        has_backbone = any((snap / sub / "vieneu_backbone_shared.data").is_file() for snap in repo_dir.iterdir() if snap.is_dir())
-        has_codec = (hub_dir / "models--OpenMOSS-Team--MOSS-Audio-Tokenizer-Nano" / "snapshots").is_dir()
-        return has_backbone and has_codec
-    return False
+        if repo_dir.is_dir():
+            has_backbone = any((snap / sub / "vieneu_backbone_shared.data").is_file() for snap in repo_dir.iterdir() if snap.is_dir())
+            has_codec = (hub_dir / "models--OpenMOSS-Team--MOSS-Audio-Tokenizer-Nano" / "snapshots").is_dir()
+            cached = has_backbone and has_codec
+    with _CACHE_LOCK:
+        _MODEL_CACHED_CACHE[key] = (now, cached)
+    return cached
 
 
-def get_engine_cache_size_mb(engine_id: str, cache_root: Path) -> float:
+def get_engine_cache_size_mb(engine_id: str, cache_root: Path, *, force_refresh: bool = False) -> float:
+    key = (engine_id, str(cache_root.resolve()))
+    now = time.monotonic()
+    if not force_refresh:
+        with _CACHE_LOCK:
+            hit = _CACHE_SIZE_CACHE.get(key)
+            if hit is not None and (now - hit[0]) < _MODEL_CACHE_TTL_S:
+                return hit[1]
+    size_mb = 0.0
     if engine_id == "vieneu":
-        return _repo_cache_size_mb(
+        size_mb = _repo_cache_size_mb(
             cache_root,
             ["pnnbao-ump/VieNeu-TTS-v3-Turbo", "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano"],
         )
-    return 0.0
+    with _CACHE_LOCK:
+        _CACHE_SIZE_CACHE[key] = (now, size_mb)
+    return size_mb
 
 
-def inspect_windows_environment(cache_root: Optional[Path] = None) -> Dict[str, Any]:
+def inspect_windows_environment(cache_root: Optional[Path] = None, *, force_refresh: bool = False) -> Dict[str, Any]:
+    if force_refresh:
+        invalidate_tts_env_cache()
     settings = get_settings()
     resolved_cache = (cache_root or settings.tts_models_cache_dir).resolve()
     ram = get_system_ram_info()
     cpu = get_cpu_capabilities()
     disk = get_disk_space_info(resolved_cache)
-    pkgs = probe_tts_packages()
+    pkgs = probe_tts_packages(force_refresh=force_refresh)
+    shared_cache_mb = get_engine_cache_size_mb("vieneu", resolved_cache, force_refresh=force_refresh)
     return {
         "os": os.name,
         "python_version": sys.version.split()[0],
@@ -186,12 +239,12 @@ def inspect_windows_environment(cache_root: Optional[Path] = None) -> Dict[str, 
         "packages": pkgs,
         "models": {
             "vieneu_int8": {
-                "cached": is_engine_model_cached("vieneu", resolved_cache, "int8"),
-                "cache_mb": get_engine_cache_size_mb("vieneu", resolved_cache),
+                "cached": is_engine_model_cached("vieneu", resolved_cache, "int8", force_refresh=force_refresh),
+                "cache_mb": shared_cache_mb,
             },
             "vieneu_fp32": {
-                "cached": is_engine_model_cached("vieneu", resolved_cache, "fp32"),
-                "cache_mb": get_engine_cache_size_mb("vieneu", resolved_cache),
+                "cached": is_engine_model_cached("vieneu", resolved_cache, "fp32", force_refresh=force_refresh),
+                "cache_mb": shared_cache_mb,
             },
         },
     }
@@ -286,7 +339,8 @@ def install_local_tts_engine(
             raise RuntimeError(f"Tải model '{engine_id}' thất bại: {proc.stderr[-600:] or proc.stdout[-400:]}")
 
     _report(100.0, f"Đã sẵn sàng engine {engine_id}.")
-    return inspect_windows_environment(cache_root)
+    invalidate_tts_env_cache()
+    return inspect_windows_environment(cache_root, force_refresh=True)
 
 
 def _build_model_download_script(engine_id: str, precision: str) -> str:

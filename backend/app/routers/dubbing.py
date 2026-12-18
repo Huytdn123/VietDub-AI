@@ -194,10 +194,14 @@ def list_engines(db: Session = Depends(get_db)):
 
 
 @router.get("/dubbing/engines/status")
-def get_engines_status(db: Session = Depends(get_db)):
+def get_engines_status(
+    refresh: bool = Query(default=False),
+    db: Session = Depends(get_db),
+):
     local_cfg = _apply_local_cfg_to_manager(db)
     env = inspect_windows_environment(
-        Path(local_cfg["models_cache_dir"]) if local_cfg.get("models_cache_dir") else None
+        Path(local_cfg["models_cache_dir"]) if local_cfg.get("models_cache_dir") else None,
+        force_refresh=refresh,
     )
     return {
         "default_engine": str(local_cfg.get("default_engine") or DEFAULT_LOCAL_TTS_ENGINE),
@@ -505,6 +509,67 @@ def assign_speaker_voice(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/projects/{project_id}/dubbing/summary")
+def get_project_dubbing_summary(
+    project_id: str,
+    db: Session = Depends(get_db),
+):
+    """Lightweight read-only dubbing summary for SubtitleEditor (no sync writes, no cache walk)."""
+    dp = db.scalar(select(DubbingProject).where(DubbingProject.project_id == project_id))
+    if not dp:
+        return {
+            "exists": False,
+            "has_any_dubbed_audio": False,
+            "mixed_audio_available": False,
+            "source_mode": "vocal_removed_bg",
+            "counts": {"total": 0, "completed": 0, "cached": 0, "pending": 0, "failed": 0},
+        }
+    rows = db.execute(
+        select(
+            DubbingSegment.generation_status,
+            DubbingSegment.synced_audio_path,
+            DubbingSegment.audio_asset_path,
+        ).where(DubbingSegment.dubbing_project_id == dp.id)
+    ).all()
+    counts = {
+        "total": len(rows),
+        "completed": 0,
+        "cached": 0,
+        "pending": 0,
+        "failed": 0,
+    }
+    has_any_dubbed_audio = False
+    for st, synced_p, raw_p in rows:
+        if st in {"COMPLETED", "SYNCED"}:
+            counts["completed"] += 1
+            if not has_any_dubbed_audio and (synced_p or raw_p):
+                has_any_dubbed_audio = True
+        elif st == "CACHED":
+            counts["cached"] += 1
+            if not has_any_dubbed_audio and ((synced_p and Path(synced_p).is_file()) or (raw_p and Path(raw_p).is_file())):
+                has_any_dubbed_audio = True
+        elif st == "PENDING":
+            counts["pending"] += 1
+        elif st == "FAILED":
+            counts["failed"] += 1
+
+    mix_cfg = dict(DEFAULT_MIX_SETTINGS)
+    try:
+        parsed_mix = json.loads(dp.mix_settings_json or "{}")
+        if isinstance(parsed_mix, dict):
+            mix_cfg.update(parsed_mix)
+    except Exception:
+        pass
+    mixed_available = bool(has_any_dubbed_audio and dp.mixed_audio_path and Path(dp.mixed_audio_path).is_file())
+    return {
+        "exists": True,
+        "has_any_dubbed_audio": has_any_dubbed_audio,
+        "mixed_audio_available": mixed_available,
+        "source_mode": str(mix_cfg.get("source_mode") or "vocal_removed_bg"),
+        "counts": counts,
+    }
+
+
 @router.get("/projects/{project_id}/dubbing")
 def get_project_dubbing(
     project_id: str,
@@ -513,7 +578,7 @@ def get_project_dubbing(
 ):
     _apply_local_cfg_to_manager(db)
     try:
-        dp = ensure_dubbing_project(db, project_id, track_id=track_id)
+        dp = ensure_dubbing_project(db, project_id, track_id=track_id, skip_sync_if_unchanged=True)
         return build_dubbing_state_payload(db, dp)
     except ValidationError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -828,6 +893,19 @@ def stream_mixed_audio(project_id: str, db: Session = Depends(get_db)):
     resolved = Path(dp.mixed_audio_path).resolve()
     if not resolved.is_relative_to(proj_paths["root"].resolve()) or not resolved.is_file():
         raise HTTPException(status_code=404, detail="File bản trộn audio không tồn tại.")
+    if resolved.suffix.lower() == ".m4a":
+        return FileResponse(path=str(resolved), media_type="audio/mp4", filename=resolved.name)
+    if resolved.suffix.lower() == ".wav":
+        preview_m4a = resolved.with_suffix(".m4a")
+        try:
+            if not preview_m4a.is_file() or preview_m4a.stat().st_mtime < resolved.stat().st_mtime:
+                tmp_m4a = preview_m4a.with_suffix(".tmp.m4a")
+                export_dubbed_audio_file(resolved, tmp_m4a, fmt="m4a")
+                tmp_m4a.replace(preview_m4a)
+            if preview_m4a.is_file():
+                return FileResponse(path=str(preview_m4a), media_type="audio/mp4", filename=preview_m4a.name)
+        except Exception:
+            pass
     return FileResponse(path=str(resolved), media_type="audio/wav", filename=resolved.name)
 
 
