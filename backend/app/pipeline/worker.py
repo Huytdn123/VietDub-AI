@@ -131,6 +131,10 @@ class JobManager:
         self.translation_factory: Optional[Callable[[Any], TranslationProvider]] = None
         self.gemini_review_factory: Optional[Callable[[Any], QualityReviewProvider]] = None
 
+    def is_running(self, job_id: str) -> bool:
+        with self._lock:
+            return job_id in self._running_jobs
+
     def recover_interrupted_jobs(self) -> None:
         with session_scope() as db:
             jobs = db.scalars(select(Job).where(Job.state.in_(ACTIVE_JOB_STATES))).all()
@@ -195,6 +199,7 @@ class JobManager:
     def pause_job(self, job_id: str) -> bool:
         with self._lock:
             self._stop_reasons[job_id] = "paused"
+            worker_active = job_id in self._running_jobs
         ev = self._get_cancel_event(job_id)
         ev.set()
         proj_id_to_stop: Optional[str] = None
@@ -203,12 +208,36 @@ class JobManager:
             if not job:
                 return False
             proj_id_to_stop = job.project_id
-            if job.state in ACTIVE_JOB_STATES:
+            self._freeze_running_stage_timings(job, "paused")
+            try:
+                cp = json.loads(job.checkpoint_data_json or "{}")
+                if not isinstance(cp, dict):
+                    cp = {}
+            except Exception:
+                cp = {}
+            cp["worker_winding_down"] = bool(worker_active)
+            job.checkpoint_data_json = json.dumps(cp, ensure_ascii=False)
+            if job.state in ACTIVE_JOB_STATES or job.state == "PAUSED":
                 job.state = "PAUSED"
-                job.current_step_message = "Đang tạm dừng & lưu tiến trình đã quét..."
+                job.current_step_message = (
+                    "Đã tạm dừng — đang hoàn tất chốt bước hiện tại..."
+                    if worker_active
+                    else "Đã tạm dừng — tiến trình & phụ đề đã được lưu, nhấn Tiếp tục để chạy tiếp."
+                )
                 proj = db.get(Project, job.project_id)
                 if proj:
                     proj.status = "paused"
+            if not worker_active and proj_id_to_stop:
+                mf = db.scalar(select(MediaFile).where(MediaFile.project_id == proj_id_to_stop))
+                if mf and mf.ocr_probe_json:
+                    try:
+                        op = json.loads(mf.ocr_probe_json)
+                        if isinstance(op, dict) and op.get("ocr_status") == "extracting":
+                            op["ocr_status"] = "paused"
+                            op["status_message"] = "Đã tạm dừng — nhấn Tiếp tục (Resume) để quét tiếp."
+                            mf.ocr_probe_json = json.dumps(op, ensure_ascii=False)
+                    except Exception:
+                        pass
         if proj_id_to_stop:
             ocr_preview_manager.cancel_extraction(proj_id_to_stop, reason="paused")
         self._emit_job_snapshot(job_id, "job_paused")
@@ -480,6 +509,7 @@ class JobManager:
 
     def _run_job_safe(self, job_id: str, retry_failed_only: bool, extra_options: Dict[str, Any]) -> None:
         acquired = False
+        terminal_event: Optional[str] = None
         try:
             with self._slot_cv:
                 while True:
@@ -501,12 +531,30 @@ class JobManager:
                 job = db.get(Job, job_id)
                 if job:
                     self._freeze_running_stage_timings(job, "paused" if reason == "paused" else "cancelled")
+                    try:
+                        cp = json.loads(job.checkpoint_data_json or "{}")
+                        if not isinstance(cp, dict):
+                            cp = {}
+                    except Exception:
+                        cp = {}
+                    cp["worker_winding_down"] = False
+                    job.checkpoint_data_json = json.dumps(cp, ensure_ascii=False)
                     if reason == "paused":
                         job.state = "PAUSED"
-                        job.current_step_message = "Đã tạm dừng — phụ đề & tiến trình đã quét được lưu, nhấn Tiếp tục để chạy tiếp."
+                        job.current_step_message = "Đã tạm dừng — tiến trình & phụ đề đã được lưu, nhấn Tiếp tục để chạy tiếp."
                         proj = db.get(Project, job.project_id)
                         if proj:
                             proj.status = "paused"
+                        mf = db.scalar(select(MediaFile).where(MediaFile.project_id == job.project_id))
+                        if mf and mf.ocr_probe_json:
+                            try:
+                                op = json.loads(mf.ocr_probe_json)
+                                if isinstance(op, dict) and op.get("ocr_status") == "extracting":
+                                    op["ocr_status"] = "paused"
+                                    op["status_message"] = "Đã tạm dừng — nhấn Tiếp tục (Resume) để quét tiếp."
+                                    mf.ocr_probe_json = json.dumps(op, ensure_ascii=False)
+                            except Exception:
+                                pass
                         add_processing_log("PAUSED", "Tác vụ xử lý đã tạm dừng và lưu checkpoint.", "INFO", job.project_id, job_id)
                     else:
                         job.state = "CANCELLED"
@@ -516,13 +564,21 @@ class JobManager:
                         if proj:
                             proj.status = "cancelled"
                         add_processing_log("CANCELLED", "Tác vụ xử lý đã bị hủy.", "WARNING", job.project_id, job_id)
-            self._emit_job_snapshot(job_id, "job_paused" if reason == "paused" else "job_cancelled")
+            terminal_event = "job_paused" if reason == "paused" else "job_cancelled"
         except Exception as exc:
             err_msg = redact_secrets(str(exc))
             with session_scope() as db:
                 job = db.get(Job, job_id)
                 if job:
                     self._freeze_running_stage_timings(job, "failed")
+                    try:
+                        cp = json.loads(job.checkpoint_data_json or "{}")
+                        if not isinstance(cp, dict):
+                            cp = {}
+                    except Exception:
+                        cp = {}
+                    cp["worker_winding_down"] = False
+                    job.checkpoint_data_json = json.dumps(cp, ensure_ascii=False)
                     job.state = "FAILED"
                     job.error_message = err_msg
                     job.current_step_message = f"Lỗi: {err_msg[:200]}"
@@ -531,7 +587,7 @@ class JobManager:
                     if proj:
                         proj.status = "failed"
                     add_processing_log("FAILED", err_msg, "ERROR", job.project_id, job_id)
-            self._emit_job_snapshot(job_id, "job_failed")
+            terminal_event = "job_failed"
         finally:
             if acquired:
                 with self._slot_cv:
@@ -539,6 +595,8 @@ class JobManager:
                     self._slot_cv.notify_all()
             with self._lock:
                 self._running_jobs.discard(job_id)
+        if terminal_event:
+            self._emit_job_snapshot(job_id, terminal_event)
 
     def _run_job(self, job_id: str, retry_failed_only: bool, extra_options: Dict[str, Any]) -> None:
         settings = get_settings()
@@ -565,10 +623,11 @@ class JobManager:
             if not job.started_at:
                 job.started_at = datetime.now(timezone.utc)
 
-            # Persist extra options in checkpoint so resume keeps them
+            # Persist extra options in checkpoint and clear winding-down flag
+            checkpoint["worker_winding_down"] = False
             if extra_options:
                 checkpoint["options"] = {**checkpoint.get("options", {}), **extra_options}
-                job.checkpoint_data_json = json.dumps(checkpoint, ensure_ascii=False)
+            job.checkpoint_data_json = json.dumps(checkpoint, ensure_ascii=False)
             options = checkpoint.get("options", {})
 
             project_id = project.id
@@ -904,7 +963,11 @@ class JobManager:
         project_id: str,
         language: str,
         cues: List[SubtitleCue] | List[MergedSegment],
+        *,
+        preserve_locked: bool = True,
     ) -> str:
+        from app.media.ocr import _is_same_or_partial_cue, _pick_cleaner_cue_text
+
         with session_scope() as db:
             track = db.scalar(
                 select(SubtitleTrack).where(
@@ -926,30 +989,79 @@ class JobManager:
                 )
                 db.add(track)
                 db.flush()
+                existing_segs: List[SubtitleSegment] = []
             else:
-                db.query(SubtitleSegment).filter(SubtitleSegment.track_id == track.id).delete()
+                existing_segs = list(
+                    db.scalars(
+                        select(SubtitleSegment)
+                        .where(SubtitleSegment.track_id == track.id)
+                        .order_by(SubtitleSegment.start_seconds, SubtitleSegment.segment_index)
+                    ).all()
+                )
 
-            for idx, cue in enumerate(cues, start=1):
+            locked_segs = (
+                [
+                    s
+                    for s in existing_segs
+                    if (s.translated_text or "").strip() or s.review_status in {"edited", "approved"}
+                ]
+                if preserve_locked
+                else []
+            )
+            if not locked_segs:
+                db.query(SubtitleSegment).filter(SubtitleSegment.track_id == track.id).delete()
+                kept_prefix: List[SubtitleSegment] = []
+                locked_horizon = -1.0
+            else:
+                locked_horizon = max(float(s.end_seconds) for s in locked_segs)
+                kept_prefix = [
+                    s
+                    for s in existing_segs
+                    if float(s.end_seconds) <= locked_horizon + 0.05
+                    or (s.translated_text or "").strip()
+                    or s.review_status in {"edited", "approved"}
+                ]
+                kept_ids = {s.id for s in kept_prefix}
+                drop_ids = [s.id for s in existing_segs if s.id not in kept_ids]
+                if drop_ids:
+                    db.query(SubtitleSegment).filter(SubtitleSegment.id.in_(drop_ids)).delete(synchronize_session=False)
+                for idx_k, ks in enumerate(kept_prefix, start=1):
+                    ks.segment_index = idx_k
+
+            next_idx = len(kept_prefix) + 1
+            last_kept = kept_prefix[-1] if kept_prefix else None
+            for cue in cues:
                 orig = (getattr(cue, "original_text", None) or getattr(cue, "text", "") or "").strip()
                 if not orig:
                     continue
+                st_s = round(max(0.0, float(cue.start_seconds)), 3)
+                en_s = round(max(st_s + 0.1, float(cue.end_seconds)), 3)
+                if kept_prefix and st_s < locked_horizon - 0.05:
+                    continue
+                if last_kept is not None:
+                    gap = st_s - float(last_kept.end_seconds)
+                    if gap <= 1.2 and _is_same_or_partial_cue(last_kept.original_text or "", orig, had_gap=(gap > 0.2)):
+                        last_kept.end_seconds = round(max(float(last_kept.end_seconds), en_s), 3)
+                        last_kept.original_text = _pick_cleaner_cue_text(last_kept.original_text or "", orig)
+                        continue
                 cue_bbox = getattr(cue, "bbox", None)
-                db.add(
-                    SubtitleSegment(
-                        project_id=project_id,
-                        track_id=track.id,
-                        segment_index=idx,
-                        start_seconds=round(max(0.0, float(cue.start_seconds)), 3),
-                        end_seconds=round(max(float(cue.start_seconds) + 0.1, float(cue.end_seconds)), 3),
-                        original_text=orig,
-                        translated_text="",
-                        speaker_id=getattr(cue, "speaker_id", None),
-                        confidence=getattr(cue, "confidence", None),
-                        review_status="pending",
-                        region_id=str(getattr(cue, "region_id", None) or "default"),
-                        bbox_json=json.dumps(cue_bbox, ensure_ascii=False) if isinstance(cue_bbox, dict) else None,
-                    )
+                seg = SubtitleSegment(
+                    project_id=project_id,
+                    track_id=track.id,
+                    segment_index=next_idx,
+                    start_seconds=st_s,
+                    end_seconds=en_s,
+                    original_text=orig,
+                    translated_text="",
+                    speaker_id=getattr(cue, "speaker_id", None),
+                    confidence=getattr(cue, "confidence", None),
+                    review_status="pending",
+                    region_id=str(getattr(cue, "region_id", None) or "default"),
+                    bbox_json=json.dumps(cue_bbox, ensure_ascii=False) if isinstance(cue_bbox, dict) else None,
                 )
+                db.add(seg)
+                last_kept = seg
+                next_idx += 1
             self._ensure_ocr_project_default_mask(db, project_id)
             return track.id
 
@@ -1318,11 +1430,19 @@ class JobManager:
                         SubtitleTrack.source_kind == "ocr",
                     )
                 )
-                if ocr_done and existing_track:
+                chunk_rows = db.scalars(select(JobChunk).where(JobChunk.job_id == job_id)).all()
+                all_chunks_done = bool(chunk_rows) and all(
+                    ch.status == "COMPLETED" and ch.raw_transcript_json is not None for ch in chunk_rows
+                )
+                if existing_track:
                     existing_segs = db.scalars(
                         select(SubtitleSegment).where(SubtitleSegment.track_id == existing_track.id)
                     ).all()
-                    if len(existing_segs) > 0:
+                    has_preserved_translations = any(
+                        bool((s.translated_text or "").strip()) or s.review_status in {"edited", "approved"}
+                        for s in existing_segs
+                    )
+                    if len(existing_segs) > 0 and (ocr_done or (all_chunks_done and has_preserved_translations)):
                         prev_ocr_sec = None
                         try:
                             if media_chk and media_chk.ocr_probe_json:
@@ -1331,6 +1451,14 @@ class JobManager:
                                     prev_ocr_sec = float(val)
                         except Exception:
                             prev_ocr_sec = None
+                        if media_chk and media_chk.ocr_probe_json and ocr_status_val == "extracting":
+                            self._persist_media_ocr_state(
+                                project_id,
+                                ocr_status="extracted",
+                                progress_percent=100.0,
+                                status_message=f"Giữ nguyên {len(existing_segs)} câu phụ đề OCR hiện có.",
+                                segment_count=len(existing_segs),
+                            )
                         self._stage_end(
                             job_id,
                             "ocr",
@@ -1611,6 +1739,20 @@ class JobManager:
                         partial_cues_cb=_flush_live_cues,
                         resume_from_seconds=resume_from_abs,
                     )
+                if self._get_cancel_event(job_id).is_set():
+                    last_abs_t = float(item["start_seconds"]) + max(
+                        (float(getattr(c, "end_seconds", 0.0) or 0.0) for c in chunk_cues),
+                        default=0.0,
+                    )
+                    if resume_from_abs is not None:
+                        last_rel_prev = max(0.0, float(resume_from_abs) - float(item["start_seconds"]))
+                        last_abs_t = max(last_abs_t, float(item["start_seconds"]) + last_rel_prev)
+                    _flush_live_cues(chunk_cues, last_abs_t)
+                    with session_scope() as db:
+                        ch = db.get(JobChunk, item["id"])
+                        if ch and ch.status == "RUNNING":
+                            ch.status = "PENDING"
+                    raise JobCancelledException("OCR bị tạm dừng giữa chunk — đã lưu tiến trình để chạy tiếp.")
                 serialized = _combine_chunk_dicts(chunk_cues)
                 with session_scope() as db:
                     ch = db.get(JobChunk, item["id"])
@@ -1748,13 +1890,49 @@ class JobManager:
             mark_burned_in=True,
         )
 
-        self._save_segments_to_track(
-            project_id,
-            track_name="Phụ đề OCR từ hình ảnh",
-            source_kind="ocr",
-            language=source_language or "auto",
-            cues=merged,
-        )
+        preserve_existing = False
+        if reuse_existing_ocr:
+            with session_scope() as db:
+                act_tr = db.scalar(
+                    select(SubtitleTrack).where(
+                        SubtitleTrack.project_id == project_id,
+                        SubtitleTrack.is_active.is_(True),
+                        SubtitleTrack.source_kind == "ocr",
+                    )
+                )
+                if act_tr:
+                    act_segs = db.scalars(select(SubtitleSegment).where(SubtitleSegment.track_id == act_tr.id)).all()
+                    preserve_existing = any(
+                        bool((s.translated_text or "").strip()) or s.review_status in {"edited", "approved"}
+                        for s in act_segs
+                    )
+
+        if preserve_existing:
+            self._upsert_live_ocr_track(
+                project_id,
+                source_language or "auto",
+                merged,
+                preserve_locked=True,
+            )
+        else:
+            self._save_segments_to_track(
+                project_id,
+                track_name="Phụ đề OCR từ hình ảnh",
+                source_kind="ocr",
+                language=source_language or "auto",
+                cues=merged,
+            )
+        try:
+            from app.services.dubbing_service import deduplicate_consecutive_subtitles
+
+            with session_scope() as db:
+                act_track = db.scalar(
+                    select(SubtitleTrack).where(SubtitleTrack.project_id == project_id, SubtitleTrack.is_active.is_(True))
+                )
+                if act_track:
+                    deduplicate_consecutive_subtitles(db, act_track.id)
+        except Exception:
+            pass
         self._stage_end(job_id, "ocr", t_ocr, p_ocr, label="Quét OCR phụ đề")
         add_processing_log(
             "EXTRACTING",
@@ -2330,9 +2508,16 @@ class JobManager:
             return
 
         used_model_label = model_override or "default"
+        active_model_override = model_override
         updated_count = 0
         batch_size = 20
         did_translate_batch = False
+        self._update_job(
+            job_id,
+            state="TRANSLATING",
+            progress=10.0 if retranslate else 58.0,
+            message=f"Đang chuẩn bị dịch phụ đề theo ngữ cảnh (0/{total} câu)...",
+        )
         for start_i in range(0, total, batch_size):
             self._check_cancelled(job_id)
             end_i = min(total, start_i + batch_size)
@@ -2365,7 +2550,7 @@ class JobManager:
                 translator = (
                     self.translation_factory(db)
                     if self.translation_factory
-                    else get_translation_provider(db, model_override=model_override)
+                    else get_translation_provider(db, model_override=active_model_override)
                 )
 
             req_items = [
@@ -2383,8 +2568,26 @@ class JobManager:
                 self._pace_between_requests(job_id)
             res = translator.translate_segments(req_items, ctx)
             did_translate_batch = True
-            if res.model_used:
-                used_model_label = res.model_used
+            requested_model = str(getattr(translator, "model", "") or "").strip()
+            actual_model = str(res.model_used or "").strip()
+            if actual_model:
+                used_model_label = actual_model
+            if (
+                self.translation_factory is None
+                and actual_model
+                and requested_model
+                and actual_model != requested_model
+            ):
+                active_model_override = actual_model
+                if hasattr(translator, "model"):
+                    translator.model = actual_model
+                add_processing_log(
+                    "TRANSLATING",
+                    f"Model {requested_model} gặp lỗi/quá tải — tự động hạ xuống {actual_model} theo thứ tự ưu tiên.",
+                    "WARNING",
+                    project_id,
+                    job_id,
+                )
             out_map = {t.segment_id: t for t in res.translations}
 
             def _line_count(txt: str) -> int:
@@ -2445,7 +2648,7 @@ class JobManager:
             msg = (
                 f"Đang dịch lại theo ngữ cảnh ({used_model_label}: {end_i}/{total} câu)..."
                 if retranslate
-                else f"Đang dịch trực tiếp theo ngữ cảnh ({end_i}/{total} câu)..."
+                else f"Đang dịch trực tiếp theo ngữ cảnh ({used_model_label}: {end_i}/{total} câu)..."
             )
             self._update_job(
                 job_id,
@@ -3178,6 +3381,17 @@ class OcrPreviewManager:
             language=source_lang,
             cues=merged_cues,
         )
+        try:
+            from app.services.dubbing_service import deduplicate_consecutive_subtitles
+
+            with session_scope() as db:
+                act_track = db.scalar(
+                    select(SubtitleTrack).where(SubtitleTrack.project_id == project_id, SubtitleTrack.is_active.is_(True))
+                )
+                if act_track:
+                    deduplicate_consecutive_subtitles(db, act_track.id)
+        except Exception:
+            pass
         final_status = str(agg_report.get("ocr_status") or "extracted")
         job_manager._persist_media_ocr_state(
             project_id,

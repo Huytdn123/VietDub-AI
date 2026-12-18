@@ -78,7 +78,7 @@ export function ProjectsPage() {
       try {
         const parsed = JSON.parse(ev.data)
         setSseJob(parsed)
-        if (['COMPLETED', 'FAILED', 'CANCELLED'].includes(parsed.state)) {
+        if (['COMPLETED', 'FAILED', 'CANCELLED', 'PAUSED'].includes(parsed.state)) {
           qc.invalidateQueries({ queryKey: ['projects'] })
           qc.invalidateQueries({ queryKey: ['dashboard'] })
         }
@@ -88,6 +88,7 @@ export function ProjectsPage() {
     }
     es.addEventListener('job_snapshot', handler)
     es.addEventListener('job_progress', handler)
+    es.addEventListener('job_paused', handler)
     es.addEventListener('job_failed', handler)
     es.addEventListener('job_cancelled', handler)
     return () => {
@@ -97,19 +98,33 @@ export function ProjectsPage() {
 
   const resumeMut = useMutation({
     mutationFn: (jobId: string) => api.resumeJob(jobId),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['projects'] }),
+    onMutate: () => setActionError(null),
+    onSuccess: (resumed) => {
+      setSseJob(resumed)
+      qc.invalidateQueries({ queryKey: ['projects'] })
+    },
+    onError: (err: any) => setActionError(err?.message || 'Không thể tiếp tục tác vụ.'),
   })
   const pauseMut = useMutation({
     mutationFn: (jobId: string) => api.pauseJob(jobId),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['projects'] }),
+    onSuccess: (paused) => {
+      setSseJob(paused)
+      qc.invalidateQueries({ queryKey: ['projects'] })
+    },
   })
   const cancelMut = useMutation({
     mutationFn: (jobId: string) => api.cancelJob(jobId),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['projects'] }),
+    onSuccess: (cancelled) => {
+      setSseJob(cancelled)
+      qc.invalidateQueries({ queryKey: ['projects'] })
+    },
   })
   const retryMut = useMutation({
     mutationFn: (jobId: string) => api.retryJob(jobId),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['projects'] }),
+    onSuccess: (retried) => {
+      setSseJob(retried)
+      qc.invalidateQueries({ queryKey: ['projects'] })
+    },
   })
   const restartMut = useMutation({
     mutationFn: (jobId: string) => api.restartJob(jobId),
@@ -181,10 +196,21 @@ export function ProjectsPage() {
   })
 
   const job = selectedProject?.latest_job
-  const liveState = sseJob?.state || job?.state
-  const liveProgress = sseJob?.progress_percent ?? job?.progress_percent ?? 0
-  const liveMsg = sseJob?.current_step_message || job?.current_step_message || ''
-  const liveError = sseJob?.error_message ?? job?.error_message
+  const sseMatchesJob = Boolean(sseJob && job && (!('id' in sseJob && sseJob.id) && !(sseJob as any).job_id || (sseJob.id || (sseJob as any).job_id) === job.id))
+  const sseAhead = (() => {
+    if (!sseMatchesJob || !sseJob || !job) return false
+    const sseActive = sseJob.state ? ACTIVE_STATES.has(sseJob.state) : false
+    const dbActive = ACTIVE_STATES.has(job.state)
+    // Prefer DB polling if SSE is still stuck in active state while DB already reached non-active, or DB progress is strictly ahead in the same active run
+    if (sseActive && !dbActive) return false
+    if (sseActive && dbActive && (job.progress_percent ?? 0) > (sseJob.progress_percent ?? 0)) return false
+    return true
+  })()
+  const effectiveJob = sseAhead && sseJob ? sseJob : job
+  const liveState = effectiveJob?.state
+  const liveProgress = effectiveJob?.progress_percent ?? 0
+  const liveMsg = effectiveJob?.current_step_message || ''
+  const liveError = effectiveJob?.error_message
   const isRunning = liveState ? ACTIVE_STATES.has(liveState) : false
 
   const [nowMs, setNowMs] = useState(() => Date.now())
@@ -194,7 +220,7 @@ export function ProjectsPage() {
     return () => window.clearInterval(timer)
   }, [isRunning])
 
-  const liveCheckpoint = (sseJob?.checkpoint_data || job?.checkpoint_data || {}) as Record<string, any>
+  const liveCheckpoint = ((sseAhead && sseJob?.checkpoint_data) || job?.checkpoint_data || {}) as Record<string, any>
   const rawStageTimings = (liveCheckpoint.stage_timings || {}) as Record<
     string,
     { label?: string; status?: string; started_at?: string; finished_at?: string | null; base_elapsed_seconds?: number; elapsed_seconds?: number }
@@ -224,7 +250,9 @@ export function ProjectsPage() {
       return {
         key,
         label: entry.label || fallbackLabel,
-        status: entry.status || 'completed',
+        status: !isRunning && entry.status === 'running'
+          ? (liveState === 'FAILED' ? 'failed' : liveState === 'CANCELLED' ? 'cancelled' : 'paused')
+          : (entry.status || 'completed'),
         seconds: sec,
       }
     })
@@ -331,15 +359,20 @@ export function ProjectsPage() {
                     <span>{providerModeLabelVi(p.provider_mode)}</span>
                     <span>{formatRelativeDate(p.created_at)}</span>
                   </div>
-                  {p.latest_job && ACTIVE_STATES.has(p.latest_job.state) && (
-                    <div className="mt-1.5 space-y-0.5">
-                      <div className="flex justify-between text-[10px] text-[#7BA0FF]">
-                        <span>{jobStateLabelVi(p.latest_job.state)}</span>
-                        <span>{p.latest_job.progress_percent.toFixed(0)}%</span>
+                  {(() => {
+                    const itemState = active ? (liveState || p.latest_job?.state) : p.latest_job?.state
+                    const itemPct = active ? liveProgress : (p.latest_job?.progress_percent ?? 0)
+                    if (!p.latest_job || !itemState || !ACTIVE_STATES.has(itemState)) return null
+                    return (
+                      <div className="mt-1.5 space-y-0.5">
+                        <div className="flex justify-between text-[10px] text-[#7BA0FF]">
+                          <span>{jobStateLabelVi(itemState)}</span>
+                          <span>{itemPct.toFixed(0)}%</span>
+                        </div>
+                        <ProgressBar value={itemPct} />
                       </div>
-                      <ProgressBar value={p.latest_job.progress_percent} />
-                    </div>
-                  )}
+                    )
+                  })()}
                 </button>
               )
             })}
@@ -483,16 +516,19 @@ export function ProjectsPage() {
                               </Button>
                             </>
                           )}
-                          {(liveState === 'PAUSED' || liveState === 'FAILED' || liveState === 'CANCELLED') && (
-                            <Button
-                              size="sm"
-                              onClick={() => resumeMut.mutate(job.id)}
-                              disabled={resumeMut.isPending || restartMut.isPending}
-                            >
-                              <Play className="h-3.5 w-3.5" />
-                              Tiếp tục (Resume)
-                            </Button>
-                          )}
+                          {(liveState === 'PAUSED' || liveState === 'FAILED' || liveState === 'CANCELLED') && (() => {
+                            const isWindingDown = liveState === 'PAUSED' && Boolean(liveCheckpoint.worker_winding_down)
+                            return (
+                              <Button
+                                size="sm"
+                                onClick={() => resumeMut.mutate(job.id)}
+                                disabled={resumeMut.isPending || restartMut.isPending || isWindingDown}
+                              >
+                                <Play className="h-3.5 w-3.5" />
+                                {isWindingDown ? 'Đang chốt bước hiện tại...' : 'Tiếp tục (Resume)'}
+                              </Button>
+                            )
+                          })()}
                           {!isRunning && selectedProject.segment_count > 0 && (
                             <Button
                               size="sm"

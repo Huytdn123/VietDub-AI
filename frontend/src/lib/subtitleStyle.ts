@@ -170,7 +170,7 @@ export function getFontCssStack(fontName: string): string {
 export const DEFAULT_SUBTITLE_STYLE: SubtitleStyleConfig = {
   preset: 'classic_white',
   fontName: 'Arial',
-  fontSize: 44,
+  fontSize: 40,
   bold: false,
   italic: false,
   primaryColorHex: '#FFFFFF',

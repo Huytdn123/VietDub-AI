@@ -43,7 +43,7 @@ export function SettingsPage() {
   const [capturingId, setCapturingId] = useState<ShortcutActionId | null>(null)
   const [shortcutWarning, setShortcutWarning] = useState<string | null>(null)
   const [fontName, setFontName] = useState('Arial')
-  const [fontSize, setFontSize] = useState(44)
+  const [fontSize, setFontSize] = useState(40)
   const [bgModeDefault, setBgModeDefault] = useState<'off' | 'box' | 'mask'>('off')
   const [maxWidthPercent, setMaxWidthPercent] = useState(78)
   const [marginV, setMarginV] = useState(28)
@@ -88,7 +88,7 @@ export function SettingsPage() {
     setShortcuts(nextShortcuts)
     saveCachedShortcutConfig({ enabled: cfg.keyboard_shortcuts_enabled !== false, bindings: nextShortcuts })
     setFontName(cfg.ass_style?.font_name ?? 'Arial')
-    setFontSize(cfg.ass_style?.font_size ?? 44)
+    setFontSize(cfg.ass_style?.font_size ?? 40)
     const assCfg = cfg.ass_style || {}
     setBgModeDefault(assCfg.mask_enabled ? 'mask' : assCfg.background_enabled || assCfg.border_style === 3 ? 'box' : 'off')
     setMaxWidthPercent(assCfg.max_width_percent ?? 78)

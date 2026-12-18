@@ -166,7 +166,7 @@ def compute_adaptive_mask_layout(
     - Clamps inside video safe boundaries and pushes upward from bottom so bottom glyphs never clip.
     """
     scale_y = max(0.45, play_res_y / 480.0)
-    base_font_px = max(12.0, float(style_config.get("font_size", 44)) * scale_y * 0.72)
+    base_font_px = max(12.0, float(style_config.get("font_size", 40)) * scale_y * 0.72)
     min_font_cfg = float(style_config.get("mask_min_font_size", 22) or 22)
     min_font_px = max(10.0, min(base_font_px, min_font_cfg * scale_y * 0.72))
 

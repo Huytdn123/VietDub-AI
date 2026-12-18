@@ -284,7 +284,7 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
               max={96}
               className="h-8 w-16 text-center"
               value={style.fontSize}
-              onChange={(e) => update({ fontSize: Math.max(10, Math.min(96, Number(e.target.value) || 44)) })}
+              onChange={(e) => update({ fontSize: Math.max(10, Math.min(96, Number(e.target.value) || 40)) })}
             />
           </div>
         </div>

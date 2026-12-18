@@ -373,7 +373,7 @@ class SubtitleTrackOut(BaseModel):
 class AssStyleConfig(BaseModel):
     preset: str = Field(default="classic_white", max_length=32)
     font_name: str = Field(default="Arial", max_length=64)
-    font_size: int = Field(default=44, ge=10, le=96)
+    font_size: int = Field(default=40, ge=10, le=96)
     bold: bool = False
     italic: bool = False
     primary_color: str = Field(default="&H00FFFFFF", max_length=16)

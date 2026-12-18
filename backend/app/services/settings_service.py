@@ -48,7 +48,7 @@ DEFAULT_APP_CONFIG: Dict[str, Any] = {
     },
     "ass_style": {
         "font_name": "Arial",
-        "font_size": 44,
+        "font_size": 40,
         "primary_color": "&H00FFFFFF",
         "secondary_color": "&H0000FFFF",
         "outline_color": "&H00000000",

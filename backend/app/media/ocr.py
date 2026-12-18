@@ -282,6 +282,44 @@ def _extract_ocr_items_with_boxes(engine, roi_bgr: np.ndarray) -> List[Tuple[Tup
     return items
 
 
+def _is_gibberish_latin_noise(norm: str, score: float) -> bool:
+    """Reject background fence/straw/texture OCR hallucinations (e.g. MASMA, VEJNA, KESNNSSNSK, MiN)."""
+    cjk_count = len(_CJK_RE.findall(norm))
+    if cjk_count > 0 or not norm.isascii():
+        return False
+    tokens = norm.split()
+    if len(tokens) != 1:
+        return False
+    tok = tokens[0]
+    letters = [ch for ch in tok if ch.isalpha()]
+    if len(letters) < 3:
+        return False
+    # Ignore pure tokens with common sentence punctuation at high confidence unless unreadable
+    alpha_str = "".join(letters)
+    vowels = sum(1 for ch in alpha_str.lower() if ch in "aeiouy")
+    vowel_ratio = vowels / float(len(alpha_str))
+    # Extreme consonant streaks, vowel starvation, or single-letter repeats (e.g. KESNNSSNSK, WXKKAAK, XXXX)
+    if re.search(r"[bcdfghjklmnpqrstvwxz]{5,}", alpha_str.lower()):
+        return True
+    if len(set(alpha_str.lower())) == 1 and len(alpha_str) >= 3:
+        return True
+    if len(alpha_str) <= 6 and re.search(r"(.)\1{2,}", alpha_str.lower()):
+        return True
+    if len(alpha_str) >= 5 and vowel_ratio < 0.18:
+        return True
+    # Weird mixed internal uppercase inside one short word (e.g. MiN, rAnD)
+    if len(alpha_str) <= 6 and any(ch.islower() for ch in alpha_str) and any(ch.isupper() for ch in alpha_str[1:]):
+        if score < 0.96:
+            return True
+    # Single unpunctuated ALL-CAPS isolated token needs high confidence (blocks MASMA/VEJNA/VMOEO on textures)
+    if tok.isalpha() and tok.isupper() and len(tok) <= 12 and score < 0.88:
+        return True
+    # Mixed-case short single word with mediocre confidence on scene textures (e.g. Mio at 0.88)
+    if tok.isalpha() and len(tok) <= 4 and score < 0.91:
+        return True
+    return False
+
+
 def _box_reject_reason(
     box: Tuple[float, float, float, float],
     text: str,
@@ -300,9 +338,14 @@ def _box_reject_reason(
     if cjk_count >= 1 and alnum_count < 1:
         return "too_short"
 
-    # Reject pure short numeric hallucinations from sparks/textures/timecodes (e.g. "25", "23", "71")
+    # Reject pure short numeric hallucinations or isolated packaging unit stamps (e.g. "25", "2.80mm")
     if cjk_count == 0 and re.fullmatch(r"[\d\s.,:%\-/#]+", norm) and len(norm) <= 5:
         return "pure_digits_noise"
+    if cjk_count == 0 and re.fullmatch(r"\d+(?:\.\d+)?\s*(?:mm|cm|ml|mg|kg|mah|hz|gb|mb|kb)", norm.lower()):
+        return "latin_texture_noise"
+
+    if _is_gibberish_latin_noise(norm, float(score)):
+        return "latin_texture_noise"
 
     # Single-character CJK or ultra-short <=2 char non-CJK requires strict confidence to block texture artifacts (e.g. "LA", "II")
     if cjk_count == 1 and len(norm) <= 1:
@@ -438,6 +481,27 @@ def _extract_subtitle_text_with_stats(
 
     if not kept:
         return "", None, None, raw_texts, [], rejects, len(raw_items)
+
+    # Filter out stray background/texture outliers when a frame clearly has real bottom/centered CJK subtitle(s)
+    cjk_bottom = [
+        (b, t, sc)
+        for b, t, sc in kept
+        if len(_CJK_RE.findall(t)) >= 2 and ((b[1] + b[3]) / 2.0) >= 0.55 and sc >= 0.90
+    ]
+    if cjk_bottom and len(kept) > len(cjk_bottom):
+        bot_min_y = min(b[1] for b, _, _ in cjk_bottom)
+        filtered_kept: List[Tuple[Tuple[float, float, float, float], str, float]] = []
+        for b, t, sc in kept:
+            cjk_cnt = len(_CJK_RE.findall(t))
+            cy = (b[1] + b[3]) / 2.0
+            is_short_latin_outlier = (cjk_cnt == 0 and len(t.split()) == 1 and len(t) <= 10)
+            is_upper_prop_outlier = (cy < bot_min_y - 0.14 and (sc < 0.95 or len(t) <= 5))
+            if is_short_latin_outlier or is_upper_prop_outlier:
+                rejects["stray_prefix_outlier"] = rejects.get("stray_prefix_outlier", 0) + 1
+                continue
+            filtered_kept.append((b, t, sc))
+        if filtered_kept:
+            kept = filtered_kept
 
     # Sort strictly top-to-bottom by exact vertical center, grouping same row only on real vertical overlap
     kept.sort(key=lambda item: ((item[0][1] + item[0][3]) / 2.0, item[0][0]))
@@ -591,17 +655,25 @@ def _cluster_probe_boxes_to_rois(boxes: List[Tuple[float, float, float, float]],
         for cl in clusters:
             cl_y1 = min(x[1] for x in cl)
             cl_y2 = max(x[3] for x in cl)
-            if (cl_y1 - 0.16) <= bcy <= (cl_y2 + 0.16):
+            # Keep bottom subtitle clusters strictly separated from upper scenery/props
+            if (cl_y1 - 0.10) <= bcy <= (cl_y2 + 0.10) and max(cl_y2, b[3]) - min(cl_y1, b[1]) <= 0.34:
                 cl.append(b)
                 placed = True
                 break
         if not placed:
             clusters.append([b])
 
+    has_strong_bottom = any((sum((x[1] + x[3]) / 2.0 for x in cl) / len(cl)) >= 0.65 and len(cl) >= 2 for cl in clusters)
     out_boxes: List[Dict[str, float]] = []
-    for cl in clusters[:3]:
-        cy1 = max(0.0, min(x[1] for x in cl) - 0.05)
-        cy2 = min(1.0, max(x[3] for x in cl) + 0.05)
+    for cl in sorted(clusters, key=lambda c: len(c), reverse=True)[:3]:
+        mean_cy = sum((x[1] + x[3]) / 2.0 for x in cl) / len(cl)
+        # Drop isolated 1-frame upper props when a dominant bottom subtitle region exists
+        if has_strong_bottom and mean_cy < 0.65 and len(cl) < 2:
+            continue
+        cy1 = max(0.0, min(x[1] for x in cl) - 0.04)
+        cy2 = min(1.0, max(x[3] for x in cl) + 0.04)
+        if has_strong_bottom and mean_cy >= 0.65:
+            cy1 = max(0.65, cy1)
         cx1 = max(0.0, min(x[0] for x in cl) - 0.08)
         cx2 = min(1.0, max(x[2] for x in cl) + 0.08)
         if (cx2 - cx1) > 0.24:
@@ -934,10 +1006,10 @@ def _pick_cleaner_cue_text(a: str, b: str) -> str:
     la = [ln.strip() for ln in _normalize_ocr_text(a).splitlines() if ln.strip()]
     lb = [ln.strip() for ln in _normalize_ocr_text(b).splitlines() if ln.strip()]
     if len(la) > 1 and lb and _is_same_or_partial_cue("\n".join(la[1:]), b):
-        if len(_collapsed_alnum(la[0])) <= 8 and not any(ch.islower() for ch in la[0]):
+        if len(_collapsed_alnum(la[0])) <= 8 and (not any(ch.islower() for ch in la[0]) or la[0].isascii()):
             return b
     if len(lb) > 1 and la and _is_same_or_partial_cue(a, "\n".join(lb[1:])):
-        if len(_collapsed_alnum(lb[0])) <= 8 and not any(ch.islower() for ch in lb[0]):
+        if len(_collapsed_alnum(lb[0])) <= 8 and (not any(ch.islower() for ch in lb[0]) or lb[0].isascii()):
             return a
     return b if len(b) > len(a) else a
 

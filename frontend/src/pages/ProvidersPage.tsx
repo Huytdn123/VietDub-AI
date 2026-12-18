@@ -185,6 +185,9 @@ export function ProvidersPage() {
                       <option key={`tr-${id}`} value={id}>{id}</option>
                     ))}
                   </Select>
+                  <p className="mt-1 text-[11px] text-slate-400">
+                    Nếu model đang chọn quá tải hoặc lỗi model (503/timeout/404), hệ thống tự động hạ lần lượt xuống các model bên dưới theo đúng thứ tự danh sách; nếu hết token/quota (429) sẽ dừng ngay để báo lỗi.
+                  </p>
                 </div>
               </div>
 

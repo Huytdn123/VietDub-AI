@@ -230,6 +230,9 @@ export const RetranslateModal: React.FC<RetranslateModalProps> = ({
                 {modelOptions.find((m) => m.id === selectedModel)?.notes}
               </p>
             )}
+            <p className="mt-1 text-[11px] text-slate-500">
+              Khi model đang chọn quá tải hoặc lỗi model (503/timeout/404), hệ thống tự động hạ lần lượt xuống model tiếp theo; nếu hết token/quota (429) sẽ dừng ngay và báo lỗi.
+            </p>
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

@@ -896,6 +896,326 @@ def test_dedup_prevents_repeated_speech_and_preserves_subtitle_end_time(isolated
         assert db.scalars(select(DubbingSegment).where(DubbingSegment.dubbing_project_id == dp.id)).all().__len__() == 1
 
 
+def test_ocr_rejects_latin_texture_noise_and_single_frame_prop_roi():
+    """Verify background fence/texture hallucinations and singleton prop boxes don't poison bottom CJK subtitles."""
+    from app.media.ocr import _box_reject_reason, _cluster_probe_boxes_to_rois, _is_same_or_partial_cue, _pick_cleaner_cue_text
+
+    # Texture hallucinations blocked
+    assert _box_reject_reason((0.44, 0.75, 0.59, 0.81), "KESNNSSNSK", 0.60, 300, 1080) == "latin_texture_noise"
+    assert _box_reject_reason((0.44, 0.75, 0.59, 0.81), "WXKKAAK", 0.57, 300, 1080) == "latin_texture_noise"
+    assert _box_reject_reason((0.40, 0.45, 0.55, 0.52), "MASMA", 0.81, 300, 1080) == "latin_texture_noise"
+    assert _box_reject_reason((0.40, 0.45, 0.55, 0.52), "VEJNA", 0.75, 300, 1080) == "latin_texture_noise"
+    assert _box_reject_reason((0.40, 0.45, 0.50, 0.52), "MiN", 0.86, 300, 1080) == "latin_texture_noise"
+    assert _box_reject_reason((0.35, 0.77, 0.42, 0.81), "XXXX", 0.98, 300, 1080) == "latin_texture_noise"
+    assert _box_reject_reason((0.65, 0.70, 0.72, 0.74), "2.80mm", 0.99, 300, 1080) == "latin_texture_noise"
+
+    # Real high-confidence English subtitles remain accepted
+    assert _box_reject_reason((0.35, 0.85, 0.65, 0.94), "SORRY.", 0.99, 300, 1080) is None
+    assert _box_reject_reason((0.25, 0.85, 0.75, 0.94), "WHAT TIME DO YOU GET UP?", 0.98, 300, 1080) is None
+    assert _box_reject_reason((0.35, 0.87, 0.65, 0.94), "请问是马兰秀吗", 1.0, 300, 1080) is None
+
+    # Stray prefix stripping keeps clean CJK cue
+    assert _pick_cleaner_cue_text("MiN\n「马兰秀」", "「马兰秀」") == "「马兰秀」"
+    assert _is_same_or_partial_cue("MASMA\n请问是马兰秀吗", "请问是马兰秀吗")
+
+    # Single mid-screen prop outlier must not expand bottom subtitle ROI upward
+    rois = _cluster_probe_boxes_to_rois(
+        [
+            (0.35, 0.87, 0.65, 0.94),
+            (0.32, 0.87, 0.67, 0.94),
+            (0.41, 0.87, 0.59, 0.94),
+            (0.31, 0.40, 0.65, 0.61),  # 1-frame envelope prop in center
+        ],
+        roi_bottom_ratio=0.28,
+    )
+    assert len(rois) == 1
+    assert rois[0]["y"] >= 0.65
+
+
+def test_pause_freezes_stage_timings_and_resume_preserves_translated_ocr_track(isolated_app, monkeypatch: pytest.MonkeyPatch):
+    """Pause freezes stage timings immediately, never marks interrupted OCR chunks COMPLETED, and preserves translated tracks."""
+    client, storage_dir, _db_path = isolated_app
+    from sqlalchemy import select
+    from app.media.subtitle_io import SubtitleCue
+    from app.models import Job, JobChunk
+    from app.pipeline.worker import JobCancelledException, job_manager
+
+    vid_path = _create_tiny_mp4(storage_dir / "pause_resume.mp4", duration_sec=6.0)
+    with session_scope() as db:
+        proj = Project(name="PauseResume", source_type="local", subtitle_mode="ocr_burned_in", status="processing")
+        db.add(proj)
+        db.flush()
+        db.add(MediaFile(project_id=proj.id, original_filename="pause_resume.mp4", stored_path=str(vid_path), duration_seconds=120.0, width=720, height=1280, fps=30.0))
+        track = SubtitleTrack(project_id=proj.id, name="OCR", source_kind="ocr", language="zh", is_active=True)
+        db.add(track)
+        db.flush()
+        s1 = SubtitleSegment(
+            project_id=proj.id, track_id=track.id, segment_index=1,
+            start_seconds=1.0, end_seconds=2.5, original_text="你好", translated_text="Xin chào", review_status="ok", region_id="bottom",
+        )
+        s2 = SubtitleSegment(
+            project_id=proj.id, track_id=track.id, segment_index=2,
+            start_seconds=207.5, end_seconds=208.82, original_text="说到底", translated_text="Nói cho cùng thì", review_status="edited", region_id="bottom",
+        )
+        db.add_all([s1, s2])
+        job = Job(
+            project_id=proj.id, state="TRANSLATING", subtitle_mode="ocr_burned_in",
+            provider_mode="gemini_only", translation_style="natural",
+            checkpoint_data_json=json.dumps({
+                "stage_timings": {
+                    "translating": {
+                        "label": "Dịch thuật AI", "status": "running",
+                        "started_at": "2026-12-17T19:00:00+00:00", "base_elapsed_seconds": 5.0, "elapsed_seconds": 5.0,
+                    }
+                }
+            }),
+        )
+        db.add(job)
+        db.flush()
+        proj_id, track_id, job_id, s1_id, s2_id = proj.id, track.id, job.id, s1.id, s2.id
+
+    # 1. Pause API must freeze running stage timing immediately (status != 'running')
+    resp = client.post(f"/api/jobs/{job_id}/pause")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["state"] == "PAUSED"
+    assert body["checkpoint_data"]["stage_timings"]["translating"]["status"] == "paused"
+    assert body["checkpoint_data"]["stage_timings"]["translating"]["elapsed_seconds"] >= 5.0
+
+    # 2. _upsert_live_ocr_track preserves locked translated/edited segments and appends tail cues only
+    job_manager._upsert_live_ocr_track(
+        proj_id,
+        "zh",
+        [
+            SubtitleCue(start_seconds=1.0, end_seconds=2.5, original_text="NOISE\n你好", region_id="bottom"),
+            SubtitleCue(start_seconds=208.0, end_seconds=208.82, original_text="说到底", region_id="bottom"),
+            SubtitleCue(start_seconds=210.5, end_seconds=212.0, original_text="别说了", region_id="bottom"),
+        ],
+        preserve_locked=True,
+    )
+    with session_scope() as db:
+        segs = db.scalars(select(SubtitleSegment).where(SubtitleSegment.track_id == track_id).order_by(SubtitleSegment.segment_index)).all()
+        assert len(segs) == 3
+        assert segs[0].id == s1_id and segs[0].original_text == "你好" and segs[0].translated_text == "Xin chào"
+        assert segs[1].id == s2_id and segs[1].original_text == "说到底" and segs[1].translated_text == "Nói cho cùng thì" and segs[1].review_status == "edited"
+        assert segs[2].original_text == "别说了" and segs[2].translated_text == "" and segs[2].start_seconds == 210.5
+
+    # 3. Interrupted OCR chunk must NOT become COMPLETED when cancel_event is set mid-chunk
+    ev = job_manager._get_cancel_event(job_id)
+    ev.clear()
+    with session_scope() as db:
+        db.add(JobChunk(job_id=job_id, chunk_index=0, start_seconds=0.0, end_seconds=120.0, overlap_start_seconds=0.0, overlap_end_seconds=120.0, status="PENDING"))
+        j = db.get(Job, job_id)
+        j.state = "EXTRACTING"
+
+    import app.pipeline.worker as worker_mod
+
+    def _mock_cancelled_ocr(*args, **kwargs):
+        ev.set()
+        return [SubtitleCue(start_seconds=1.0, end_seconds=2.5, original_text="你好", region_id="bottom")]
+
+    monkeypatch.setattr(worker_mod, "extract_burned_in_subtitles_ocr", _mock_cancelled_ocr)
+    with pytest.raises(JobCancelledException):
+        job_manager._run_ocr_stage(
+            job_id=job_id, project_id=proj_id, video_path=vid_path, duration_seconds=120.0,
+            chunk_duration=600, overlap_seconds=6, retry_failed_only=False, source_language="zh",
+            app_cfg={}, prov_cfg={}, ocr_engine="auto", reuse_existing_ocr=True,
+        )
+    with session_scope() as db:
+        ch = db.scalar(select(JobChunk).where(JobChunk.job_id == job_id))
+        assert ch.status == "PENDING"
+        j = db.get(Job, job_id)
+        cp = json.loads(j.checkpoint_data_json or "{}")
+        assert "0" in (cp.get("ocr_partial_chunks") or {})
+
+    # 4. If all chunks are COMPLETED & active track has translations, _run_ocr_stage(reuse_existing_ocr=True) must NOT overwrite even when ocr_status=='extracting'
+    ev.clear()
+    with session_scope() as db:
+        ch = db.scalar(select(JobChunk).where(JobChunk.job_id == job_id))
+        ch.status = "COMPLETED"
+        ch.raw_transcript_json = json.dumps([{"start_seconds": 1.0, "end_seconds": 2.5, "text": "DIRTY_OLD"}])
+        mf = db.scalar(select(MediaFile).where(MediaFile.project_id == proj_id))
+        mf.ocr_probe_json = json.dumps({"ocr_status": "extracting"})
+    job_manager._run_ocr_stage(
+        job_id=job_id, project_id=proj_id, video_path=vid_path, duration_seconds=120.0,
+        chunk_duration=600, overlap_seconds=6, retry_failed_only=False, source_language="zh",
+        app_cfg={}, prov_cfg={}, ocr_engine="auto", reuse_existing_ocr=True,
+    )
+    with session_scope() as db:
+        active_tr = db.scalar(select(SubtitleTrack).where(SubtitleTrack.project_id == proj_id, SubtitleTrack.is_active.is_(True)))
+        assert active_tr.id == track_id
+        segs = db.scalars(select(SubtitleSegment).where(SubtitleSegment.track_id == track_id).order_by(SubtitleSegment.segment_index)).all()
+        assert segs[0].original_text == "你好" and segs[0].translated_text == "Xin chào"
+
+
+def test_gemini_translation_sequential_model_fallback(isolated_app, monkeypatch: pytest.MonkeyPatch):
+    """Translation and retranslate must fall back downward sequentially from selected model on errors."""
+    from types import SimpleNamespace
+    from sqlalchemy import select
+    from app.models import Job, ProcessingLog
+    from app.pipeline.worker import job_manager
+    from app.providers.base import TranslationContext, TranslationSegmentRequest
+    from app.providers.gemini_provider import (
+        GeminiTranslationProvider,
+        _StructuredTranslationItem,
+        _StructuredTranslationResponse,
+        get_translation_fallback_chain,
+    )
+
+    assert get_translation_fallback_chain("gemini-4-hydrogen") == [
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemma-4-31b-it",
+        "gemini-3.6-flash",
+        "gemini-3.1-flash-lite",
+        "gemini-3.5-flash-lite",
+    ]
+    assert get_translation_fallback_chain("gemma-4-31b-it") == [
+        "gemma-4-31b-it",
+        "gemini-3.6-flash",
+        "gemini-3.1-flash-lite",
+        "gemini-3.5-flash-lite",
+    ]
+    assert get_translation_fallback_chain("gemini-3.5-flash-lite") == ["gemini-3.5-flash-lite"]
+
+    called_models: list[str] = []
+
+    class _FakeModels:
+        def generate_content(self, *, model: str, contents: str, config):
+            called_models.append(model)
+            if model == "gemini-3.8-flash":
+                raise RuntimeError("503 UNAVAILABLE overloaded")
+            if model == "gemma-4-31b-it":
+                raise RuntimeError("404 NOT_FOUND")
+            payload = json.loads(contents)
+            items = [
+                _StructuredTranslationItem(segment_id=s["segment_id"], translated_text=f"[{model}] {s['original_text']}")
+                for s in payload["segments_to_translate"]
+            ]
+            return SimpleNamespace(parsed=_StructuredTranslationResponse(translations=items), text="")
+
+    fake_client = SimpleNamespace(models=_FakeModels())
+    monkeypatch.setattr("app.providers.gemini_provider._build_client", lambda api_key=None, api_version=None: fake_client)
+    monkeypatch.setattr("app.pipeline.worker.JobManager._pace_between_requests", lambda self, jid, min_s=0.0, max_s=0.0: None)
+
+    prov = GeminiTranslationProvider(model="gemini-3.8-flash", api_key="test-key")
+    res = prov.translate_segments(
+        [TranslationSegmentRequest(segment_id="s1", segment_index=1, start_seconds=0.0, end_seconds=1.0, original_text="Hello")],
+        TranslationContext(source_language="en", target_language="vi", translation_style="natural"),
+    )
+    assert called_models == ["gemini-3.8-flash", "gemma-4-31b-it", "gemini-3.6-flash"]
+    assert res.model_used == "gemini-3.6-flash"
+    assert res.translations[0].translated_text == "[gemini-3.6-flash] Hello"
+
+    # Auth errors must fail fast without cycling through fallback models
+    called_models.clear()
+
+    class _AuthFailModels:
+        def generate_content(self, *, model: str, contents: str, config):
+            called_models.append(model)
+            raise RuntimeError("401 API_KEY_INVALID")
+
+    monkeypatch.setattr(
+        "app.providers.gemini_provider._build_client",
+        lambda api_key=None, api_version=None: SimpleNamespace(models=_AuthFailModels()),
+    )
+    with pytest.raises(Exception) as exc_info:
+        GeminiTranslationProvider(model="gemini-4-hydrogen", api_key="bad-key").translate_segments(
+            [TranslationSegmentRequest(segment_id="s1", segment_index=1, start_seconds=0.0, end_seconds=1.0, original_text="Hello")],
+            TranslationContext(source_language="en", target_language="vi", translation_style="natural"),
+        )
+    assert called_models == ["gemini-4-hydrogen"]
+    assert getattr(exc_info.value, "code", None) == "auth_error"
+
+    # Quota/token exhaustion (429) must also stop immediately without cycling through fallback models
+    called_models.clear()
+
+    class _QuotaFailModels:
+        def generate_content(self, *, model: str, contents: str, config):
+            called_models.append(model)
+            raise RuntimeError("429 RESOURCE_EXHAUSTED quota")
+
+    monkeypatch.setattr(
+        "app.providers.gemini_provider._build_client",
+        lambda api_key=None, api_version=None: SimpleNamespace(models=_QuotaFailModels()),
+    )
+    with pytest.raises(Exception) as quota_exc:
+        GeminiTranslationProvider(model="gemini-4-hydrogen", api_key="test-key").translate_segments(
+            [TranslationSegmentRequest(segment_id="s1", segment_index=1, start_seconds=0.0, end_seconds=1.0, original_text="Hello")],
+            TranslationContext(source_language="en", target_language="vi", translation_style="natural"),
+        )
+    assert called_models == ["gemini-4-hydrogen"]
+    assert getattr(quota_exc.value, "code", None) == "quota_exceeded"
+
+    # Worker multi-batch retranslate remembers downgraded model for subsequent batches and logs downgrade
+    batch_calls: list[str] = []
+
+    class _WorkerModels:
+        def generate_content(self, *, model: str, contents: str, config):
+            batch_calls.append(model)
+            if model == "gemini-3.8-flash":
+                raise RuntimeError("503 UNAVAILABLE overloaded")
+            payload = json.loads(contents)
+            items = [
+                _StructuredTranslationItem(segment_id=s["segment_id"], translated_text=f"VI {s['index']}")
+                for s in payload["segments_to_translate"]
+            ]
+            return SimpleNamespace(parsed=_StructuredTranslationResponse(translations=items), text="")
+
+    monkeypatch.setattr(
+        "app.providers.gemini_provider._build_client",
+        lambda api_key=None, api_version=None: SimpleNamespace(models=_WorkerModels()),
+    )
+    with session_scope() as db:
+        proj = Project(name="FallbackWorker", source_type="local", subtitle_mode="ocr_burned_in", status="processing")
+        db.add(proj)
+        db.flush()
+        track = SubtitleTrack(project_id=proj.id, name="OCR", source_kind="ocr", language="en", is_active=True)
+        db.add(track)
+        db.flush()
+        for i in range(1, 25):
+            db.add(
+                SubtitleSegment(
+                    project_id=proj.id,
+                    track_id=track.id,
+                    segment_index=i,
+                    start_seconds=float(i),
+                    end_seconds=float(i) + 0.8,
+                    original_text=f"Line {i}",
+                    translated_text=f"Old {i}",
+                    review_status="ok",
+                )
+            )
+        job = Job(
+            project_id=proj.id,
+            state="TRANSLATING",
+            subtitle_mode="ocr_burned_in",
+            provider_mode="gemini_only",
+            translation_style="natural",
+        )
+        db.add(job)
+        db.flush()
+        proj_id, track_id, job_id = proj.id, track.id, job.id
+
+    job_manager._run_translation_stage(
+        job_id=job_id,
+        project_id=proj_id,
+        source_language="en",
+        target_language="vi",
+        translation_style="natural",
+        options={"retranslate": True, "translation_model": "gemini-3.8-flash", "retranslate_scope": "all"},
+        checkpoint={},
+    )
+    assert batch_calls == ["gemini-3.8-flash", "gemma-4-31b-it", "gemma-4-31b-it"]
+    with session_scope() as db:
+        segs = db.scalars(select(SubtitleSegment).where(SubtitleSegment.track_id == track_id).order_by(SubtitleSegment.segment_index)).all()
+        assert len(segs) == 24 and all(s.translated_text.startswith("VI ") for s in segs)
+        warn_logs = db.scalars(select(ProcessingLog).where(ProcessingLog.job_id == job_id, ProcessingLog.level == "WARNING")).all()
+        assert any("gemma-4-31b-it" in lg.message for lg in warn_logs)
+
+
+
+
 
 
 

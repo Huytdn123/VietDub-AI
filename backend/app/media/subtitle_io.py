@@ -457,7 +457,7 @@ def format_ass(
     st = style_config or {}
     scale_y = max(0.15, float(play_res_y) / 480.0)
     font_name = str(st.get("font_name", "Arial"))
-    font_size = int(st.get("font_size", 44))
+    font_size = int(st.get("font_size", 40))
     # Match CSS em-box size in libass (Windows GDI tmHeight/em ~ 1.117)
     ass_em_factor = 1.117
     css_font = font_size * scale_y * 0.72

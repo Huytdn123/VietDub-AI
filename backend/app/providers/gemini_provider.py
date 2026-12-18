@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import random
 import re
 import time
@@ -29,6 +30,7 @@ from app.providers.base import (
 from app.security.secrets import get_gemini_api_key, redact_secrets
 
 T = TypeVar("T")
+logger = logging.getLogger(__name__)
 
 CURATED_GEMINI_MODELS = [
     {
@@ -74,6 +76,65 @@ CURATED_GEMINI_MODELS = [
         "notes": "Tốc độ rất nhanh (~11s/bài), tiết kiệm chi phí cho phụ đề dài nhưng dễ lỗi chính tả/vượt 42 ký tự.",
     },
 ]
+
+TRANSLATION_MODEL_FALLBACK_ORDER: List[str] = [
+    str(m["id"])
+    for m in CURATED_GEMINI_MODELS
+    if "translation" in (m.get("roles") or [])
+]
+
+
+def get_translation_fallback_chain(primary_model: str) -> List[str]:
+    """Return sequential model fallback chain starting from selected model downward."""
+    chosen = (primary_model or "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+    if chosen in TRANSLATION_MODEL_FALLBACK_ORDER:
+        idx = TRANSLATION_MODEL_FALLBACK_ORDER.index(chosen)
+        return list(TRANSLATION_MODEL_FALLBACK_ORDER[idx:])
+    return [chosen, *TRANSLATION_MODEL_FALLBACK_ORDER]
+
+
+_NON_FALLBACK_ERROR_CODES = {"missing_api_key", "sdk_missing", "auth_error", "quota_exceeded"}
+
+
+def _run_with_model_fallback(
+    primary_model: str,
+    call_for_model: Callable[[str], T],
+    *,
+    auto_fallback: bool = True,
+) -> tuple[T, str]:
+    """Run Gemini operation and step down sequentially to fallback models on per-model errors."""
+    chosen = (primary_model or "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+    chain = get_translation_fallback_chain(chosen) if auto_fallback else [chosen]
+    last_err: Optional[ProviderError] = None
+    for idx, candidate_model in enumerate(chain):
+        has_next = idx < len(chain) - 1
+        try:
+            if not has_next:
+                res = _with_backoff(lambda m=candidate_model: call_for_model(m), max_attempts=4, base_delay=2.0)
+                return res, candidate_model
+            try:
+                return call_for_model(candidate_model), candidate_model
+            except Exception as first_exc:
+                mapped = _classify_gemini_exception(first_exc)
+                if mapped.code in _NON_FALLBACK_ERROR_CODES:
+                    raise mapped from first_exc
+                if mapped.code == "transient_error" and mapped.status_code not in (503, 502, 500):
+                    time.sleep(1.0)
+                    return call_for_model(candidate_model), candidate_model
+                raise mapped from first_exc
+        except Exception as exc:
+            mapped = _classify_gemini_exception(exc)
+            last_err = mapped
+            if mapped.code in _NON_FALLBACK_ERROR_CODES or not has_next:
+                raise mapped from exc
+            logger.warning(
+                "Gemini model %s failed (%s); falling back to %s",
+                candidate_model,
+                mapped.code,
+                chain[idx + 1],
+            )
+    assert last_err is not None
+    raise last_err
 
 
 class _StructuredTranscriptCue(BaseModel):
@@ -182,7 +243,7 @@ def _classify_gemini_exception(exc: Exception) -> ProviderError:
         return ProviderError(
             f"Gemini API vượt giới hạn quota/tần suất (429): {msg}",
             code="quota_exceeded",
-            retryable=True,
+            retryable=False,
             status_code=429,
         )
     if status_code in (401, 403) or "api_key_invalid" in lower or "invalid api key" in lower or "permission_denied" in lower:
@@ -576,9 +637,15 @@ class GeminiTranscriptionProvider(TranscriptionProvider):
 class GeminiTranslationProvider(TranslationProvider):
     name = "gemini"
 
-    def __init__(self, model: str = "gemini-4-hydrogen", api_key: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        model: str = "gemini-4-hydrogen",
+        api_key: Optional[str] = None,
+        auto_fallback: bool = True,
+    ) -> None:
         self.model = (model or "gemini-4-hydrogen").strip()
         self.api_key = api_key
+        self.auto_fallback = auto_fallback
 
     def translate_segments(
         self,
@@ -632,9 +699,9 @@ class GeminiTranslationProvider(TranslationProvider):
             "8. Translate the text while preserving the exact original line structure. Treat each newline as a mandatory structural boundary. Return the same number of lines in the same order. Do not merge, split, add, or remove lines. Translate content only, without reformatting the author's subtitle layout."
         )
 
-        def _call():
+        def _call_model(candidate_model: str):
             resp = client.models.generate_content(
-                model=self.model,
+                model=candidate_model,
                 contents=json.dumps(payload, ensure_ascii=False),
                 config=types.GenerateContentConfig(
                     system_instruction=system_instruction,
@@ -646,9 +713,19 @@ class GeminiTranslationProvider(TranslationProvider):
             parsed = getattr(resp, "parsed", None)
             if parsed is None:
                 parsed = _StructuredTranslationResponse.model_validate_json(resp.text)
+            if segments and (not parsed.translations or not any((item.translated_text or "").strip() for item in parsed.translations)):
+                raise ProviderError(
+                    f"Model {candidate_model} trả về kết quả dịch rỗng.",
+                    code="empty_translation",
+                    retryable=True,
+                )
             return parsed
 
-        parsed = _with_backoff(_call, max_attempts=4, base_delay=2.0)
+        parsed, active_model = _run_with_model_fallback(
+            self.model,
+            _call_model,
+            auto_fallback=self.auto_fallback,
+        )
         by_id = {item.segment_id: item.translated_text.strip() for item in parsed.translations}
         outputs = [
             TranslatedSegmentOutput(
@@ -658,7 +735,7 @@ class GeminiTranslationProvider(TranslationProvider):
             )
             for s in segments
         ]
-        return TranslationResult(translations=outputs, model_used=self.model)
+        return TranslationResult(translations=outputs, model_used=active_model)
 
 
 class GeminiQualityReviewProvider(QualityReviewProvider):
@@ -713,9 +790,9 @@ class GeminiQualityReviewProvider(QualityReviewProvider):
             "Chỉ báo cáo những lỗi thực sự cần sửa; nếu câu dịch đã tốt thì không cần đưa vào findings."
         )
 
-        def _call():
+        def _call_model(candidate_model: str):
             resp = client.models.generate_content(
-                model=self.model,
+                model=candidate_model,
                 contents=json.dumps(payload, ensure_ascii=False),
                 config=types.GenerateContentConfig(
                     system_instruction=system_instruction,
@@ -729,7 +806,7 @@ class GeminiQualityReviewProvider(QualityReviewProvider):
                 parsed = _StructuredReviewResponse.model_validate_json(resp.text)
             return parsed
 
-        parsed = _with_backoff(_call, max_attempts=3, base_delay=2.0)
+        parsed, active_model = _run_with_model_fallback(self.model, _call_model, auto_fallback=True)
         valid_ids = {s.segment_id for s in segments}
         findings = [
             ReviewFinding(
@@ -745,7 +822,7 @@ class GeminiQualityReviewProvider(QualityReviewProvider):
         return QualityReviewResult(
             findings=findings,
             provider_name=self.name,
-            model_used=self.model,
+            model_used=active_model,
             raw_summary=parsed.summary,
         )
 
@@ -776,9 +853,9 @@ def gemini_shorten_subtitle(
         f"NHƯNG PHẢI bảo toàn đầy đủ ý nghĩa cốt lõi và tên riêng, KHÔNG bỏ sót thông tin quan trọng."
     )
 
-    def _call():
+    def _call_model(candidate_model: str):
         resp = client.models.generate_content(
-            model=model,
+            model=candidate_model,
             contents=prompt,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
@@ -791,5 +868,5 @@ def gemini_shorten_subtitle(
             parsed = _ShortenedSubtitleResponse.model_validate_json(resp.text)
         return parsed
 
-    parsed = _with_backoff(_call, max_attempts=2, base_delay=1.0)
+    parsed, _used = _run_with_model_fallback(model, _call_model, auto_fallback=True)
     return parsed.shortened_text.strip(), parsed.reason.strip()

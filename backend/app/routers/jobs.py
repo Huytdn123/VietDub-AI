@@ -216,6 +216,11 @@ def resume_job(job_id: str, db: Session = Depends(get_db)):
         return serialize_job(db, job)
     if job.state in ACTIVE_JOB_STATES and job.state != "PENDING":
         raise HTTPException(status_code=409, detail="Tác vụ đang chạy.")
+    if job_manager.is_running(job_id):
+        raise HTTPException(
+            status_code=409,
+            detail="Tác vụ đang hoàn tất lưu checkpoint tạm dừng, vui lòng chờ vài giây rồi thử lại.",
+        )
 
     job.state = "PENDING"
     job.error_message = None
@@ -363,6 +368,13 @@ async def stream_job_events(job_id: str, request: Request, db: Session = Depends
     if not job:
         raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ.")
 
+    try:
+        initial_cp = json.loads(job.checkpoint_data_json or "{}")
+        if not isinstance(initial_cp, dict):
+            initial_cp = {}
+    except Exception:
+        initial_cp = {}
+
     initial_snapshot = {
         "event": "job_snapshot",
         "job_id": job.id,
@@ -374,6 +386,7 @@ async def stream_job_events(job_id: str, request: Request, db: Session = Depends
         "completed_chunks": job.completed_chunks,
         "failed_chunks": job.failed_chunks,
         "error_message": job.error_message,
+        "checkpoint_data": initial_cp,
     }
     loop = asyncio.get_running_loop()
     queue = job_event_bus.subscribe(job_id, loop)
