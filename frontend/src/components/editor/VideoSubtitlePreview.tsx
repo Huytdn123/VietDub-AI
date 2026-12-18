@@ -35,6 +35,8 @@ interface Props {
   positionEditMode?: boolean
   onPositionChange?: (posX: number, posY: number, seg?: SubtitleSegment) => void
   fallbackOcrBbox?: { x: number; y: number; w: number; h: number } | null
+  muted?: boolean
+  onToggleMute?: () => void
 }
 
 export const VideoSubtitlePreview: React.FC<Props> = ({
@@ -55,6 +57,8 @@ export const VideoSubtitlePreview: React.FC<Props> = ({
   positionEditMode = false,
   onPositionChange,
   fallbackOcrBbox = null,
+  muted,
+  onToggleMute,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const stageRef = useRef<HTMLDivElement | null>(null)
@@ -65,6 +69,18 @@ export const VideoSubtitlePreview: React.FC<Props> = ({
   const [isMuted, setIsMuted] = useState(false)
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [compareHideMask, setCompareHideMask] = useState(false)
+  const [renderTime, setRenderTime] = useState(currentTime)
+  const lastParentNotifyRef = useRef(0)
+  const onTimeUpdateRef = useRef(onTimeUpdate)
+  onTimeUpdateRef.current = onTimeUpdate
+
+  useEffect(() => {
+    if (!isPlaying) {
+      setRenderTime(currentTime)
+    } else if (Math.abs(currentTime - renderTime) > 0.45) {
+      setRenderTime(currentTime)
+    }
+  }, [currentTime, isPlaying])
 
   const [dragState, setDragState] = useState<{ key: string; x: number; y: number } | null>(null)
   const dragOffsetRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 })
@@ -93,16 +109,23 @@ export const VideoSubtitlePreview: React.FC<Props> = ({
     }
   }, [videoUrl])
 
-  // Smooth 60fps time sync while playing so subtitle transitions never lag
+  // Smooth 60fps local overlay sync while throttling parent editor updates to ~5fps
   useEffect(() => {
     let rafId = 0
     const tick = () => {
       const vid = videoRef.current
       if (vid && !vid.paused && !vid.ended) {
         const t = vid.currentTime
-        onTimeUpdate(t)
+        setRenderTime(t)
+        const now = performance.now()
+        if (now - lastParentNotifyRef.current >= 180) {
+          lastParentNotifyRef.current = now
+          onTimeUpdateRef.current(t)
+        }
         if (replayUntilSeconds != null && t >= replayUntilSeconds) {
           vid.pause()
+          setRenderTime(t)
+          onTimeUpdateRef.current(t)
           onReplayWindowFinished?.()
           return
         }
@@ -120,6 +143,10 @@ export const VideoSubtitlePreview: React.FC<Props> = ({
       setIsPlaying(false)
       onPlayStateChange?.(false)
       cancelAnimationFrame(rafId)
+      if (vid) {
+        setRenderTime(vid.currentTime)
+        onTimeUpdateRef.current(vid.currentTime)
+      }
     }
     if (vid) {
       vid.addEventListener('play', onPlay)
@@ -133,7 +160,7 @@ export const VideoSubtitlePreview: React.FC<Props> = ({
         vid.removeEventListener('pause', onPause)
       }
     }
-  }, [videoRef, replayUntilSeconds, onTimeUpdate, onPlayStateChange, onReplayWindowFinished])
+  }, [videoRef, replayUntilSeconds, onPlayStateChange, onReplayWindowFinished])
 
   const neighborBboxMap = useMemo(() => buildNeighborOcrFallbackMap(segments), [segments])
 
@@ -141,10 +168,10 @@ export const VideoSubtitlePreview: React.FC<Props> = ({
   const activeCues = useMemo(() => {
     if (displayMode === 'off') return []
     const hits = segments.filter(
-      (s) => currentTime >= s.start_seconds - 0.025 && currentTime <= s.end_seconds
+      (s) => renderTime >= s.start_seconds - 0.025 && renderTime <= s.end_seconds
     )
     if (hits.length > 0) return hits
-    if (selectedSegment && Math.abs(currentTime - selectedSegment.start_seconds) <= 0.06) {
+    if (selectedSegment && Math.abs(renderTime - selectedSegment.start_seconds) <= 0.06) {
       return [selectedSegment]
     }
     if (positionEditMode) {
@@ -158,7 +185,7 @@ export const VideoSubtitlePreview: React.FC<Props> = ({
       ]
     }
     return []
-  }, [segments, selectedSegment, currentTime, displayMode, positionEditMode])
+  }, [segments, selectedSegment, renderTime, displayMode, positionEditMode])
 
   const contentRect = useMemo(() => {
     const cw = Math.max(1, boxSize.width)
@@ -222,7 +249,13 @@ export const VideoSubtitlePreview: React.FC<Props> = ({
     else vid.pause()
   }
 
+  const effectiveMuted = muted !== undefined ? muted : isMuted
+
   const toggleMute = () => {
+    if (onToggleMute) {
+      onToggleMute()
+      return
+    }
     const vid = videoRef.current
     if (!vid) return
     vid.muted = !vid.muted
@@ -247,31 +280,49 @@ export const VideoSubtitlePreview: React.FC<Props> = ({
             <video
               ref={videoRef}
               src={videoUrl}
+              preload="metadata"
               onClick={togglePlayPause}
               className={`${isFullscreen ? 'h-full w-full max-h-none' : maxHeightClass} w-full cursor-pointer object-contain`}
               controls={false}
               onTimeUpdate={(e) => {
                 const t = e.currentTarget.currentTime
-                onTimeUpdate(t)
+                setRenderTime(t)
+                const now = performance.now()
+                if (e.currentTarget.paused || now - lastParentNotifyRef.current >= 180) {
+                  lastParentNotifyRef.current = now
+                  onTimeUpdateRef.current(t)
+                }
                 if (replayUntilSeconds != null && t >= replayUntilSeconds && !e.currentTarget.paused) {
                   e.currentTarget.pause()
+                  onTimeUpdateRef.current(t)
                   onReplayWindowFinished?.()
                 }
               }}
-              onSeeked={(e) => onTimeUpdate(e.currentTarget.currentTime)}
-              onSeeking={(e) => onTimeUpdate(e.currentTarget.currentTime)}
+              onSeeked={(e) => {
+                const t = e.currentTarget.currentTime
+                setRenderTime(t)
+                onTimeUpdateRef.current(t)
+              }}
+              onSeeking={(e) => {
+                const t = e.currentTarget.currentTime
+                setRenderTime(t)
+                onTimeUpdateRef.current(t)
+              }}
               onLoadedMetadata={(e) => {
                 if (Number.isFinite(e.currentTarget.duration)) {
                   setDurationSec(e.currentTarget.duration)
                   onDurationChange?.(e.currentTarget.duration)
                 }
-                setIsMuted(e.currentTarget.muted)
+                if (muted === undefined) setIsMuted(e.currentTarget.muted)
                 if (e.currentTarget.videoWidth > 0 && e.currentTarget.videoHeight > 0) {
                   setVideoMeta({
                     width: e.currentTarget.videoWidth,
                     height: e.currentTarget.videoHeight,
                   })
                 }
+              }}
+              onVolumeChange={(e) => {
+                if (muted === undefined) setIsMuted(e.currentTarget.muted)
               }}
             />
 
@@ -593,7 +644,7 @@ export const VideoSubtitlePreview: React.FC<Props> = ({
               </button>
 
               <span className="shrink-0 font-mono text-[11px] text-slate-300">
-                {formatMiniTime(currentTime)} / {formatMiniTime(durationSec)}
+                {formatMiniTime(renderTime)} / {formatMiniTime(durationSec)}
               </span>
 
               <input
@@ -601,11 +652,12 @@ export const VideoSubtitlePreview: React.FC<Props> = ({
                 min={0}
                 max={Math.max(0.1, durationSec)}
                 step={0.05}
-                value={Math.min(currentTime, Math.max(0.1, durationSec))}
+                value={Math.min(renderTime, Math.max(0.1, durationSec))}
                 onChange={(e) => {
                   const t = Number(e.target.value)
+                  setRenderTime(t)
                   if (videoRef.current) videoRef.current.currentTime = t
-                  onTimeUpdate(t)
+                  onTimeUpdateRef.current(t)
                 }}
                 className="h-1.5 min-w-[80px] flex-1 cursor-pointer accent-[#315EFB]"
               />
@@ -613,10 +665,14 @@ export const VideoSubtitlePreview: React.FC<Props> = ({
               <button
                 type="button"
                 onClick={toggleMute}
-                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[#282F42] bg-[#141824] text-slate-200 hover:bg-[#1E2436]"
-                title={isMuted ? 'Bật tiếng' : 'Tắt tiếng'}
+                className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors ${
+                  effectiveMuted
+                    ? 'border-rose-500/50 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
+                    : 'border-[#282F42] bg-[#141824] text-slate-200 hover:bg-[#1E2436]'
+                }`}
+                title={effectiveMuted ? 'Bật tiếng' : 'Tắt tiếng'}
               >
-                {isMuted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+                {effectiveMuted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
               </button>
 
               {styleConfig.maskEnabled && (

@@ -149,8 +149,8 @@ export function ExportModal({
     setAudioMode('original')
     setDubMixedReady(false)
     api
-      .getProjectDubbing(project.id)
-      .then((res) => setDubMixedReady(Boolean(res?.dubbing_project?.mixed_audio_available)))
+      .getProjectDubbingSummary(project.id)
+      .then((res) => setDubMixedReady(Boolean(res?.mixed_audio_available)))
       .catch(() => setDubMixedReady(false))
   }, [open, project?.id])
 
@@ -245,7 +245,7 @@ export function ExportModal({
   }
 
   return (
-    <Modal open={open} onClose={onClose} title="Xem trước & Xuất Phụ đề / Video" maxWidth="max-w-4xl">
+    <Modal open={open} onClose={onClose} title="Xem trước & Xuất Phụ đề / Video" maxWidth="max-w-5xl">
       <div className="space-y-4">
         {errorMsg && (
           <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
@@ -404,9 +404,9 @@ export function ExportModal({
         {/* Video Mode */}
         {exportGroup === 'video' && (
           <div className="space-y-3">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="grid grid-cols-1 gap-3.5 rounded-xl border border-[#232734] bg-[#0E1016] p-4 sm:grid-cols-2 lg:grid-cols-3">
               <div>
-                <Label>Định dạng video đầu ra</Label>
+                <Label>Định dạng video</Label>
                 <Select
                   value={videoFormat}
                   onChange={(e) => {
@@ -418,7 +418,7 @@ export function ExportModal({
                   }}
                 >
                   <option value={sourceFormat}>
-                    {sourceFormat.toUpperCase()} (Mặc định — Giữ gốc)
+                    {sourceFormat.toUpperCase()} (Giữ gốc)
                   </option>
                   {(['mp4', 'mkv', 'mov', 'avi', 'webm'] as const)
                     .filter((f) => f !== sourceFormat)
@@ -431,7 +431,7 @@ export function ExportModal({
               </div>
 
               <div>
-                <Label>Kiểu gắn phụ đề</Label>
+                <Label>Kiểu phụ đề</Label>
                 <Select value={videoMode} onChange={(e) => setVideoMode(e.target.value as any)}>
                   <option value="burn_in">Gắn cứng lên hình (Burn-in)</option>
                   <option value="soft" disabled={videoFormat === 'avi'}>
@@ -441,7 +441,16 @@ export function ExportModal({
               </div>
 
               <div>
-                <Label>Chất lượng video xuất</Label>
+                <Label>Nội dung phụ đề</Label>
+                <Select value={contentMode} onChange={(e) => setContentMode(e.target.value as any)}>
+                  <option value="vietnamese">Tiếng Việt</option>
+                  <option value="original">Bản gốc</option>
+                  <option value="bilingual">Song ngữ</option>
+                </Select>
+              </div>
+
+              <div>
+                <Label>Chất lượng hình ảnh</Label>
                 <Select
                   value={videoQuality}
                   disabled={videoMode === 'soft'}
@@ -452,23 +461,15 @@ export function ExportModal({
                     setPreset(QUALITY_PRESET[q])
                   }}
                 >
-                  <option value="original">
-                    Giữ nguyên chất lượng (CRF 16 · Fast — Mặc định)
-                  </option>
-                  <option value="high">
-                    Cao nhất / Sắc nét (CRF 14 · Medium)
-                  </option>
-                  <option value="balanced">
-                    Cân bằng dung lượng (CRF 20 · Fast)
-                  </option>
-                  <option value="compact">
-                    Nén nhỏ / Xuất nhanh (CRF 26 · Veryfast)
-                  </option>
+                  <option value="original">Giữ nguyên gốc (CRF 16 · Fast)</option>
+                  <option value="high">Cao nhất (CRF 14 · Medium)</option>
+                  <option value="balanced">Cân bằng (CRF 20 · Fast)</option>
+                  <option value="compact">File nhẹ / Nhanh (CRF 26)</option>
                 </Select>
               </div>
 
               <div>
-                <Label>Độ phân giải xuất</Label>
+                <Label>Độ phân giải</Label>
                 <Select
                   value={resolution}
                   disabled={videoMode === 'soft'}
@@ -484,11 +485,11 @@ export function ExportModal({
                     return (
                       <>
                         <option value="original">
-                          Giữ nguyên gốc ({sw && sh ? `${sw}×${sh}` : 'Gốc'} — Mặc định)
+                          Gốc ({sw && sh ? `${sw}×${sh}` : 'Mặc định'})
                         </option>
                         <option value="1080p">Full HD 1080p ({dims(1080)})</option>
-                        <option value="1440p">2K QHD 1440p ({dims(1440)})</option>
-                        <option value="2160p">4K UHD 2160p ({dims(2160)})</option>
+                        <option value="1440p">2K 1440p ({dims(1440)})</option>
+                        <option value="2160p">4K 2160p ({dims(2160)})</option>
                         <option value="720p">HD 720p ({dims(720)})</option>
                         <option value="480p">SD 480p ({dims(480)})</option>
                       </>
@@ -498,42 +499,33 @@ export function ExportModal({
               </div>
 
               <div>
-                <Label>Nội dung phụ đề</Label>
-                <Select value={contentMode} onChange={(e) => setContentMode(e.target.value as any)}>
-                  <option value="vietnamese">Tiếng Việt</option>
-                  <option value="original">Bản gốc</option>
-                  <option value="bilingual">Song ngữ</option>
-                </Select>
-              </div>
-
-              <div className="sm:col-span-2 lg:col-span-3">
-                <Label className="flex items-center justify-between gap-2">
-                  <span>Âm thanh khi xuất video (Lồng tiếng + Phụ đề)</span>
-                  {!dubMixedReady && project?.id && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onClose()
-                        navigate(`/dubbing/${project.id}`)
-                      }}
-                      className="inline-flex items-center gap-1 text-[11px] font-normal text-[#7BA0FF] hover:underline"
-                    >
-                      <Mic className="h-3 w-3" /> Chưa có bản lồng tiếng — Mở Lồng tiếng Local →
-                    </button>
-                  )}
-                </Label>
-                <Select
-                  value={audioMode}
-                  onChange={(e) => setAudioMode(e.target.value as 'original' | 'dubbed_only' | 'dubbed_plus_original')}
-                >
-                  <option value="original">Giữ nguyên âm thanh gốc (Chỉ phụ đề)</option>
-                  <option value="dubbed_only" disabled={!dubMixedReady}>
-                    Vừa lồng tiếng vừa có phụ đề — Thay bằng bản trộn Local TTS {dubMixedReady ? '(Sẵn sàng)' : '(Chưa tạo)'}
-                  </option>
-                  <option value="dubbed_plus_original" disabled={!dubMixedReady}>
-                    Lồng tiếng Local mặc định + Kèm track gốc phụ {dubMixedReady ? '(Sẵn sàng)' : '(Chưa tạo)'}
-                  </option>
-                </Select>
+                <Label>Âm thanh xuất ra</Label>
+                {dubMixedReady ? (
+                  <Select
+                    value={audioMode}
+                    onChange={(e) => setAudioMode(e.target.value as 'original' | 'dubbed_only' | 'dubbed_plus_original')}
+                  >
+                    <option value="original">Âm thanh gốc</option>
+                    <option value="dubbed_only">Lồng tiếng Việt (Thay tiếng gốc)</option>
+                    <option value="dubbed_plus_original">Lồng tiếng Việt + Kèm tiếng gốc</option>
+                  </Select>
+                ) : (
+                  <div className="flex h-9 items-center justify-between gap-2 rounded-lg border border-[#232734] bg-[#0B0C10] px-2.5 text-[11px] text-slate-300">
+                    <span className="truncate">Giữ âm thanh gốc</span>
+                    {project?.id && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose()
+                          navigate(`/dubbing/${project.id}`)
+                        }}
+                        className="inline-flex shrink-0 items-center gap-1 font-medium text-[#7BA0FF] hover:underline"
+                      >
+                        <Mic className="h-3 w-3" /> Lồng tiếng
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
 

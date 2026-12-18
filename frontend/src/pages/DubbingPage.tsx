@@ -107,13 +107,17 @@ export function DubbingPage() {
   })
   const { data: enginesStatusData, refetch: refetchEnginesStatus } = useQuery({
     queryKey: ['dubbing-engines-status'],
-    queryFn: api.getDubbingEnginesStatus,
-    refetchInterval: 8000,
+    queryFn: () => api.getDubbingEnginesStatus(false),
+    refetchInterval: 30_000,
   })
   const { data: workerWrap, refetch: refetchWorker } = useQuery({
     queryKey: ['dubbing-worker-status'],
     queryFn: api.getDubbingWorkerStatus,
-    refetchInterval: 4000,
+    refetchInterval: (q) => {
+      const st = q.state.data?.worker?.state
+      const busy = q.state.data?.dubbing_job_active || st === 'BUSY' || st === 'LOADING_MODEL' || st === 'STARTING'
+      return busy ? 3_000 : 10_000
+    },
   })
 
   const { data: dubState, isLoading: dubLoading, refetch: refetchDubState } = useQuery<DubbingProjectState>({
@@ -192,7 +196,13 @@ export function DubbingPage() {
 
   const refreshAll = () => {
     refetchEngines()
-    refetchEnginesStatus()
+    void qc
+      .fetchQuery({
+        queryKey: ['dubbing-engines-status'],
+        queryFn: () => api.getDubbingEnginesStatus(true),
+        staleTime: 0,
+      })
+      .catch(() => refetchEnginesStatus())
     refetchWorker()
     refetchDubState()
     refetchVoices()

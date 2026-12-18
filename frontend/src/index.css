@@ -27,3 +27,13 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   background: #353C4E;
 }
+
+.auto-resize-ta {
+  field-sizing: content;
+  min-height: 34px;
+}
+
+.subtitle-card-cv {
+  content-visibility: auto;
+  contain-intrinsic-size: 0 118px;
+}

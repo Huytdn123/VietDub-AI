@@ -1,5 +1,5 @@
-import React from 'react'
-import { Bold, Palette, Italic, RotateCcw, Sparkles } from 'lucide-react'
+import React, { useState } from 'react'
+import { Bold, ChevronDown, ChevronLeft, ChevronUp, Italic, RotateCcw, Sparkles } from 'lucide-react'
 import {
   BilingualOrder,
   DEFAULT_SUBTITLE_STYLE,
@@ -18,6 +18,7 @@ interface Props {
   style: SubtitleStyleConfig
   onChange: (next: SubtitleStyleConfig, immediate?: boolean) => void
   onReset: () => void
+  onBack?: () => void
   saveStatus?: 'saved' | 'saving' | 'error'
   selectedSegment?: SubtitleSegment | null
   applyScope?: 'project' | 'segment'
@@ -26,10 +27,37 @@ interface Props {
   autoScaledFromFontSize?: number | null
 }
 
+const SliderRow: React.FC<{
+  label: string
+  valueText: string
+  min: number
+  max: number
+  step?: number
+  value: number
+  onChange: (val: number) => void
+}> = ({ label, valueText, min, max, step = 1, value, onChange }) => (
+  <div>
+    <div className="mb-1 flex items-center justify-between text-[11px]">
+      <span className="text-slate-300">{label}</span>
+      <span className="font-mono text-slate-400">{valueText}</span>
+    </div>
+    <input
+      type="range"
+      min={min}
+      max={max}
+      step={step}
+      value={value}
+      onChange={(e) => onChange(Number(e.target.value))}
+      className="w-full cursor-pointer accent-[#315EFB]"
+    />
+  </div>
+)
+
 export const SubtitleStyleEditor: React.FC<Props> = ({
   style,
   onChange,
   onReset,
+  onBack,
   saveStatus = 'saved',
   selectedSegment = null,
   applyScope = 'project',
@@ -37,6 +65,9 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
   onResetSegmentOverride,
   autoScaledFromFontSize = null,
 }) => {
+  const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [bgDetailsOpen, setBgDetailsOpen] = useState(false)
+
   const update = (patch: Partial<SubtitleStyleConfig>, markCustom = true, immediate = false) => {
     onChange(
       {
@@ -151,61 +182,86 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
     )
   }
 
+  const regionTag =
+    selectedSegment?.region_id && selectedSegment.region_id !== 'default'
+      ? ` · ${selectedSegment.region_id}`
+      : ''
+
   return (
-    <div className="space-y-4 rounded-xl border border-[#232734] bg-[#12141B] p-4 text-xs">
-      {/* Header & Presets */}
+    <div className="space-y-4 text-xs">
+      {/* Single unified header — zero duplicate titles or buttons */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#232734] pb-3">
-        <div className="flex items-center gap-2">
-          <Palette className="h-4 w-4 text-[#7BA0FF]" />
-          <span className="font-semibold text-white">Tùy chỉnh giao diện phụ đề (Live Style)</span>
+        <div className="flex min-w-0 items-center gap-2">
+          {onBack && (
+            <button
+              type="button"
+              onClick={onBack}
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[#252B3B] bg-[#0E1016] text-slate-300 transition-colors hover:border-slate-500 hover:text-white"
+              title="Quay lại danh sách phụ đề"
+              aria-label="Quay lại danh sách phụ đề"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
+          )}
+          <span className="truncate text-sm font-semibold text-white">Giao diện phụ đề</span>
           <Badge tone={saveStatus === 'error' ? 'danger' : saveStatus === 'saving' ? 'accent' : 'success'}>
-            {saveStatus === 'saving' ? 'Đang lưu...' : saveStatus === 'error' ? 'Lỗi lưu' : 'Đã lưu theo dự án'}
+            {saveStatus === 'saving' ? 'Đang lưu...' : saveStatus === 'error' ? 'Lỗi lưu' : 'Đã lưu'}
           </Badge>
         </div>
-        <Button size="sm" variant="outline" onClick={onReset}>
-          <RotateCcw className="h-3.5 w-3.5" /> Reset Style mặc định
+
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={onReset}
+          title="Đưa giao diện phụ đề về mặc định"
+          className="px-2 text-[11px] text-slate-300 hover:text-white"
+        >
+          <RotateCcw className="h-3.5 w-3.5" /> Mặc định
         </Button>
       </div>
 
-      {/* Optional Region/Segment override scope selector when a segment is active */}
+      {/* Scope toggle */}
       {selectedSegment && onChangeApplyScope && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#232734] bg-[#0B0C10] px-3 py-2 text-[11px]">
-          <div className="flex items-center gap-1.5">
-            <span className="text-slate-400">Phạm vi chỉnh:</span>
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#232734] bg-[#0E1016] p-1 text-[11px]">
+          <div className="flex flex-1 gap-1">
             <button
               type="button"
               onClick={() => onChangeApplyScope('project')}
-              className={`rounded px-2 py-0.5 font-medium ${
-                applyScope === 'project' ? 'bg-[#315EFB] text-white' : 'bg-[#151924] text-slate-400 hover:text-white'
+              className={`flex-1 rounded-md px-2.5 py-1.5 font-medium transition-colors ${
+                applyScope === 'project'
+                  ? 'bg-[#315EFB] text-white'
+                  : 'text-slate-400 hover:bg-[#171B26] hover:text-white'
               }`}
             >
-              Toàn bộ dự án
+              Cả dự án
             </button>
             <button
               type="button"
               onClick={() => onChangeApplyScope('segment')}
-              className={`rounded px-2 py-0.5 font-medium ${
-                applyScope === 'segment' ? 'bg-[#315EFB] text-white' : 'bg-[#151924] text-slate-400 hover:text-white'
+              className={`flex-1 rounded-md px-2.5 py-1.5 font-medium transition-colors ${
+                applyScope === 'segment'
+                  ? 'bg-[#315EFB] text-white'
+                  : 'text-slate-400 hover:bg-[#171B26] hover:text-white'
               }`}
             >
-              Chỉ câu #{selectedSegment.segment_index} ({selectedSegment.region_id || 'default'})
+              Riêng câu #{selectedSegment.segment_index}{regionTag}
             </button>
           </div>
           {selectedSegment.style_override && onResetSegmentOverride && (
             <button
               type="button"
               onClick={() => onResetSegmentOverride(selectedSegment.id)}
-              className="text-amber-300 hover:underline"
+              className="px-2 text-[11px] font-medium text-amber-300 hover:underline"
             >
-              Reset vùng này về chung
+              Bỏ riêng
             </button>
           )}
         </div>
       )}
 
-      {/* 1.5 Presets */}
+      {/* Presets */}
       <div className="space-y-1.5">
-        <Label>Preset nhanh (tự lưu thành Custom khi chỉnh thông số)</Label>
+        <Label className="text-[11px] text-slate-400">Mẫu nhanh</Label>
         <div className="flex flex-wrap gap-1.5">
           {(Object.keys(SUBTITLE_STYLE_PRESETS) as StylePresetId[]).map((pid) => {
             const p = SUBTITLE_STYLE_PRESETS[pid]
@@ -219,7 +275,7 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
                 className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
                   active
                     ? 'border-[#315EFB] bg-[#315EFB]/20 text-white'
-                    : 'border-[#252B3B] bg-[#0B0C10] text-slate-300 hover:border-slate-500 hover:text-white'
+                    : 'border-[#252B3B] bg-[#0E1016] text-slate-300 hover:border-slate-500 hover:text-white'
                 }`}
               >
                 <Sparkles className="h-3 w-3 text-[#7BA0FF]" />
@@ -230,10 +286,10 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* 1.1 Font & 1.2 Kích thước / Màu sắc */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+      {/* Essential Typography & Colors */}
+      <div className="grid grid-cols-1 gap-3 rounded-xl border border-[#232734] bg-[#0E1016] p-3.5 sm:grid-cols-2">
         <div className="sm:col-span-2">
-          <Label>Font chữ (hỗ trợ đầy đủ dấu Tiếng Việt &amp; Tiếng Trung)</Label>
+          <Label>Font chữ</Label>
           <Select value={style.fontName} onChange={(e) => update({ fontName: e.target.value })}>
             <optgroup label="Font Hệ thống Windows">
               {SUBTITLE_FONTS.filter((f) => f.category === 'system').map((f) => (
@@ -258,20 +314,20 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
             </optgroup>
           </Select>
           <div
-            className="mt-1.5 rounded border border-[#232734] bg-[#0B0C10] px-2.5 py-1 text-[11px] text-slate-300"
+            className="mt-1.5 truncate rounded-md border border-[#1E2330] bg-[#0B0C10] px-2.5 py-1 text-[11px] text-slate-300"
             style={{
               fontFamily: getFontCssStack(style.fontName),
               fontWeight: style.bold ? 700 : 400,
               fontStyle: style.italic ? 'italic' : 'normal',
             }}
           >
-            Kiểm tra hiển thị dấu: Tiếng Việt có dấu ă â đ ê ô ơ ư · 中文简体測試 123
+            Tiếng Việt có dấu ă â đ ê ô ơ ư · 中文 123
           </div>
         </div>
 
         <div>
           <Label className="flex flex-wrap items-center gap-1.5">
-            <span>Cỡ chữ ({style.fontSize}px)</span>
+            <span>Cỡ chữ</span>
             {applyScope === 'segment' && autoScaledFromFontSize != null && autoScaledFromFontSize !== style.fontSize && (
               <span className="rounded bg-[#315EFB]/20 px-1.5 py-0.5 text-[10px] font-normal text-[#9BB7FF]">
                 Tự co từ {autoScaledFromFontSize}px
@@ -279,7 +335,7 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
             )}
             {applyScope === 'segment' && style.manualFontSize && (
               <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-normal text-amber-200">
-                Riêng câu này
+                Riêng
               </span>
             )}
           </Label>
@@ -290,13 +346,13 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
               max={84}
               value={style.fontSize}
               onChange={(e) => update({ fontSize: Number(e.target.value) })}
-              className="flex-1 accent-[#315EFB]"
+              className="flex-1 cursor-pointer accent-[#315EFB]"
             />
             <Input
               type="number"
               min={10}
               max={96}
-              className="h-8 w-16 text-center"
+              className="h-8 w-16 text-center font-mono text-[11px]"
               value={style.fontSize}
               onChange={(e) => update({ fontSize: Math.max(10, Math.min(96, Number(e.target.value) || 40)) })}
             />
@@ -304,23 +360,23 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
         </div>
 
         <div>
-          <Label>Kiểu chữ (Đậm / Nghiêng)</Label>
-          <div className="flex gap-2">
+          <Label>Kiểu chữ</Label>
+          <div className="flex gap-1.5">
             <button
               type="button"
               onClick={() => update({ bold: !style.bold }, true, true)}
-              className={`flex flex-1 items-center justify-center gap-1 rounded-lg border py-1.5 font-medium ${
+              className={`flex h-8 flex-1 items-center justify-center gap-1 rounded-lg border text-[11px] font-medium transition-colors ${
                 style.bold
                   ? 'border-[#315EFB] bg-[#315EFB]/20 text-white'
                   : 'border-[#252B3B] bg-[#0B0C10] text-slate-400 hover:text-white'
               }`}
             >
-              <Bold className="h-3.5 w-3.5" /> Đậm (Bold)
+              <Bold className="h-3.5 w-3.5" /> Đậm
             </button>
             <button
               type="button"
               onClick={() => update({ italic: !style.italic }, true, true)}
-              className={`flex flex-1 items-center justify-center gap-1 rounded-lg border py-1.5 font-medium ${
+              className={`flex h-8 flex-1 items-center justify-center gap-1 rounded-lg border text-[11px] font-medium transition-colors ${
                 style.italic
                   ? 'border-[#315EFB] bg-[#315EFB]/20 text-white'
                   : 'border-[#252B3B] bg-[#0B0C10] text-slate-400 hover:text-white'
@@ -332,11 +388,11 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
         </div>
 
         <div>
-          <Label>Màu chữ chính</Label>
+          <Label>Màu chữ</Label>
           <div className="flex items-center gap-2">
             <Input
               type="color"
-              className="h-8 w-12 p-1"
+              className="h-8 w-11 p-0.5"
               value={style.primaryColorHex}
               onChange={(e) => update({ primaryColorHex: e.target.value })}
             />
@@ -349,28 +405,11 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
         </div>
 
         <div>
-          <Label>Màu chữ dòng phụ (Song ngữ)</Label>
+          <Label>Màu viền</Label>
           <div className="flex items-center gap-2">
             <Input
               type="color"
-              className="h-8 w-12 p-1"
-              value={style.secondaryTextColorHex}
-              onChange={(e) => update({ secondaryTextColorHex: e.target.value })}
-            />
-            <Input
-              className="h-8 flex-1 font-mono text-[11px]"
-              value={style.secondaryTextColorHex}
-              onChange={(e) => update({ secondaryTextColorHex: e.target.value })}
-            />
-          </div>
-        </div>
-
-        <div>
-          <Label>Màu viền chữ</Label>
-          <div className="flex items-center gap-2">
-            <Input
-              type="color"
-              className="h-8 w-12 p-1"
+              className="h-8 w-11 p-0.5"
               value={style.outlineColorHex}
               onChange={(e) => update({ outlineColorHex: e.target.value })}
             />
@@ -378,52 +417,21 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
               className="h-8 flex-1 font-mono text-[11px]"
               value={style.outlineColorHex}
               onChange={(e) => update({ outlineColorHex: e.target.value })}
-            />
-          </div>
-        </div>
-
-        <div>
-          <Label>Độ dày viền ({style.outlineWidth}px) &amp; Bóng ({style.shadowDepth})</Label>
-          <div className="grid grid-cols-2 gap-2">
-            <input
-              type="range"
-              min={0}
-              max={6}
-              step={0.5}
-              value={style.outlineWidth}
-              title="Độ dày viền"
-              onChange={(e) => update({ outlineWidth: Number(e.target.value) })}
-              className="accent-[#315EFB]"
-            />
-            <input
-              type="range"
-              min={0}
-              max={5}
-              step={0.5}
-              value={style.shadowDepth}
-              title="Độ bóng đổ"
-              onChange={(e) => update({ shadowDepth: Number(e.target.value) })}
-              className="accent-[#315EFB]"
             />
           </div>
         </div>
       </div>
 
-      {/* 1.3 Nền phụ đề & Che phụ đề gốc (gộp 1 khối thống nhất) */}
-      <div className="space-y-3 rounded-lg border border-[#315EFB]/30 bg-[#0B0C10] p-3">
+      {/* Background / Mask */}
+      <div className="space-y-3 rounded-xl border border-[#232734] bg-[#0E1016] p-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <div className="font-semibold text-white">Nền phụ đề &amp; Che chữ gốc</div>
-            <div className="text-[11px] text-slate-400">
-              Chọn nền chữ thông thường hoặc nền đen tự động che sạch chữ hardsub gốc bên dưới.
-            </div>
-          </div>
-          <div className="inline-flex rounded-lg border border-[#252B3B] bg-[#12151E] p-0.5 text-[11px]">
+          <span className="font-medium text-white">Nền phụ đề</span>
+          <div className="inline-flex rounded-lg border border-[#252B3B] bg-[#0B0C10] p-0.5 text-[11px]">
             {(
               [
-                ['off', 'Tắt nền'],
-                ['box', 'Nền chữ'],
-                ['mask', 'Che chữ gốc (Tự động)'],
+                ['off', 'Tắt'],
+                ['box', 'Hộp nền'],
+                ['mask', 'Che chữ gốc'],
               ] as Array<['off' | 'box' | 'mask', string]>
             ).map(([mode, label]) => (
               <button
@@ -432,7 +440,7 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
                 onClick={() => setBackgroundMode(mode)}
                 className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
                   bgMode === mode
-                    ? 'bg-[#315EFB] text-white shadow-sm'
+                    ? 'bg-[#315EFB] text-white'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
@@ -443,40 +451,14 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
         </div>
 
         {bgMode !== 'off' && (
-          <div className="space-y-3 border-t border-[#1E2330] pt-2.5">
-            {bgMode === 'mask' && (
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-4">
-                  <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-200">
-                    <input
-                      type="checkbox"
-                      checked={style.maskAutoLayout}
-                      onChange={(e) => update({ maskAutoLayout: e.target.checked }, true, true)}
-                    />
-                    Auto Layout (co font / giãn ngang tự động)
-                  </label>
-                  <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-200">
-                    <input
-                      type="checkbox"
-                      checked={style.maskAutoSize}
-                      onChange={(e) => update({ maskAutoSize: e.target.checked }, true, true)}
-                    />
-                    Tự tính kích thước W/H
-                  </label>
-                </div>
-                <Button size="sm" variant="outline" onClick={handleResetMaskAuto}>
-                  <RotateCcw className="h-3 w-3" /> Reset về Auto
-                </Button>
-              </div>
-            )}
-
+          <div className="space-y-3 border-t border-[#1E2330] pt-3">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <Label>{bgMode === 'mask' ? 'Màu nền che (Mask Color)' : 'Màu nền'}</Label>
+                <Label>{bgMode === 'mask' ? 'Màu che' : 'Màu nền'}</Label>
                 <div className="flex items-center gap-2">
                   <Input
                     type="color"
-                    className="h-8 w-12 p-1"
+                    className="h-8 w-11 p-0.5"
                     value={style.bgColorHex}
                     onChange={(e) => update({ bgColorHex: e.target.value })}
                   />
@@ -487,196 +469,198 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
                   />
                 </div>
               </div>
-              <div>
-                <Label>
-                  {bgMode === 'mask' ? 'Độ đục che phủ' : 'Độ đậm nền'} ({Math.round(style.bgOpacity * 100)}%)
-                </Label>
-                <input
-                  type="range"
+              <div className="pt-0.5">
+                <SliderRow
+                  label={bgMode === 'mask' ? 'Độ che phủ' : 'Độ đậm nền'}
+                  valueText={`${Math.round(style.bgOpacity * 100)}%`}
                   min={bgMode === 'mask' ? 0.2 : 0}
                   max={1}
                   step={0.05}
                   value={style.bgOpacity}
-                  onChange={(e) => update({ bgOpacity: Number(e.target.value) })}
-                  className="mt-2 w-full accent-[#315EFB]"
+                  onChange={(v) => update({ bgOpacity: v })}
                 />
               </div>
+            </div>
 
-              {bgMode === 'mask' ? (
-                <div>
-                  <Label>Rộng tối đa ({style.maskMaxWidthPct}%) &amp; Bo góc ({style.bgRadius}px)</Label>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      type="range"
+            <button
+              type="button"
+              onClick={() => setBgDetailsOpen((v) => !v)}
+              className="flex w-full items-center justify-between rounded-lg border border-[#1E2330] bg-[#0B0C10] px-2.5 py-1.5 text-[11px] font-medium text-slate-300 transition-colors hover:border-[#2E3548] hover:text-white"
+            >
+              <span>Tinh chỉnh nền chi tiết</span>
+              {bgDetailsOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+            </button>
+
+            {bgDetailsOpen && (
+              <div className="space-y-3 rounded-lg border border-[#1E2330] bg-[#0B0C10] p-3">
+                {bgMode === 'mask' && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
+                    <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-200">
+                      <label className="flex cursor-pointer items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={style.maskAutoLayout}
+                          onChange={(e) => update({ maskAutoLayout: e.target.checked }, true, true)}
+                        />
+                        Tự co font / giãn ngang
+                      </label>
+                      <label className="flex cursor-pointer items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={style.maskAutoSize}
+                          onChange={(e) => update({ maskAutoSize: e.target.checked }, true, true)}
+                        />
+                        Tự tính kích thước
+                      </label>
+                    </div>
+                    <Button size="sm" variant="ghost" onClick={handleResetMaskAuto} className="px-2 text-[11px]">
+                      <RotateCcw className="h-3 w-3" /> Auto
+                    </Button>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <SliderRow
+                    label="Bo góc"
+                    valueText={`${style.bgRadius}px`}
+                    min={0}
+                    max={24}
+                    value={style.bgRadius}
+                    onChange={(v) => update({ bgRadius: v })}
+                  />
+                  {bgMode === 'mask' && (
+                    <SliderRow
+                      label="Rộng tối đa"
+                      valueText={`${style.maskMaxWidthPct}%`}
                       min={40}
                       max={100}
                       step={2}
                       value={style.maskMaxWidthPct}
-                      onChange={(e) => update({ maskMaxWidthPct: Number(e.target.value) })}
-                      className="accent-[#315EFB]"
+                      onChange={(v) => update({ maskMaxWidthPct: v })}
                     />
-                    <input
-                      type="range"
-                      min={0}
-                      max={24}
-                      step={1}
-                      value={style.bgRadius}
-                      onChange={(e) => update({ bgRadius: Number(e.target.value) })}
-                      className="accent-[#315EFB]"
-                    />
-                  </div>
-                </div>
-              ) : (
-                <div>
-                  <Label>Bo góc nền ({style.bgRadius}px)</Label>
-                  <input
-                    type="range"
-                    min={0}
-                    max={24}
-                    step={1}
-                    value={style.bgRadius}
-                    onChange={(e) => update({ bgRadius: Number(e.target.value) })}
-                    className="mt-2 w-full accent-[#315EFB]"
-                  />
-                </div>
-              )}
-
-              <div>
-                <Label>Đệm chữ-mép (X: {style.bgPaddingX} / Y: {style.bgPaddingY}px)</Label>
-                <div className="mt-1 grid grid-cols-2 gap-2">
-                  <input
-                    type="range"
+                  )}
+                  <SliderRow
+                    label="Đệm ngang (X)"
+                    valueText={`${style.bgPaddingX}px`}
                     min={2}
                     max={36}
                     value={style.bgPaddingX}
-                    onChange={(e) => update({ bgPaddingX: Number(e.target.value) })}
-                    className="accent-[#315EFB]"
+                    onChange={(v) => update({ bgPaddingX: v })}
                   />
-                  <input
-                    type="range"
+                  <SliderRow
+                    label="Đệm dọc (Y)"
+                    valueText={`${style.bgPaddingY}px`}
                     min={2}
                     max={24}
                     value={style.bgPaddingY}
-                    onChange={(e) => update({ bgPaddingY: Number(e.target.value) })}
-                    className="accent-[#315EFB]"
+                    onChange={(v) => update({ bgPaddingY: v })}
                   />
-                </div>
-              </div>
 
-              {bgMode === 'mask' && (
-                <>
-                  <div>
-                    <Label>Cỡ chữ nhỏ nhất khi tự co ({style.maskMinFontSize}px) &amp; Cao max ({style.maskMaxHeightPct}%)</Label>
-                    <div className="grid grid-cols-2 gap-2">
-                      <input
-                        type="range"
+                  {bgMode === 'mask' && (
+                    <>
+                      <SliderRow
+                        label="Cỡ chữ nhỏ nhất khi tự co"
+                        valueText={`${style.maskMinFontSize}px`}
                         min={10}
                         max={28}
-                        step={1}
                         value={style.maskMinFontSize}
-                        onChange={(e) => update({ maskMinFontSize: Number(e.target.value) })}
-                        className="accent-[#315EFB]"
+                        onChange={(v) => update({ maskMinFontSize: v })}
                       />
-                      <input
-                        type="range"
+                      <SliderRow
+                        label="Chiều cao tối đa"
+                        valueText={`${style.maskMaxHeightPct}%`}
                         min={15}
                         max={65}
-                        step={1}
                         value={style.maskMaxHeightPct}
-                        onChange={(e) => update({ maskMaxHeightPct: Number(e.target.value) })}
-                        className="accent-[#315EFB]"
+                        onChange={(v) => update({ maskMaxHeightPct: v })}
                       />
-                    </div>
-                  </div>
-                  {!style.maskAutoSize && (
-                    <div className="grid grid-cols-2 gap-2">
-                      <div>
-                        <Label>Rộng cố định (%)</Label>
-                        <Input
-                          type="number"
-                          min={20}
-                          max={100}
-                          value={style.maskFixedWidthPct ?? 86}
-                          onChange={(e) =>
-                            update({ maskFixedWidthPct: Math.max(20, Math.min(100, Number(e.target.value) || 86)) })
-                          }
-                        />
-                      </div>
-                      <div>
-                        <Label>Cao cố định (px)</Label>
-                        <Input
-                          type="number"
-                          min={28}
-                          max={300}
-                          value={style.maskFixedHeightPx ?? 64}
-                          onChange={(e) =>
-                            update({ maskFixedHeightPx: Math.max(28, Math.min(300, Number(e.target.value) || 64)) })
-                          }
-                        />
-                      </div>
-                    </div>
-                  )}
-                </>
-              )}
-
-              {bgMode === 'box' && (
-                <>
-                  <div className="sm:col-span-2 flex items-center justify-between border-t border-[#1E2330] pt-2">
-                    <span className="text-[11px] text-slate-300">Nền riêng cho từng dòng khi hiển thị song ngữ</span>
-                    <Switch
-                      checked={style.bilingualSeparateBg}
-                      onChange={(checked) => update({ bilingualSeparateBg: checked }, true, true)}
-                    />
-                  </div>
-
-                  {style.bilingualSeparateBg && (
-                    <>
-                      <div>
-                        <Label>Màu nền dòng phụ (Song ngữ)</Label>
-                        <div className="flex items-center gap-2">
-                          <Input
-                            type="color"
-                            className="h-8 w-12 p-1"
-                            value={style.secondaryBgColorHex}
-                            onChange={(e) => update({ secondaryBgColorHex: e.target.value })}
-                          />
-                          <Input
-                            className="h-8 flex-1 font-mono text-[11px]"
-                            value={style.secondaryBgColorHex}
-                            onChange={(e) => update({ secondaryBgColorHex: e.target.value })}
-                          />
-                        </div>
-                      </div>
-                      <div>
-                        <Label>Độ đậm nền dòng phụ ({Math.round(style.secondaryBgOpacity * 100)}%)</Label>
-                        <input
-                          type="range"
-                          min={0}
-                          max={1}
-                          step={0.05}
-                          value={style.secondaryBgOpacity}
-                          onChange={(e) => update({ secondaryBgOpacity: Number(e.target.value) })}
-                          className="mt-2 w-full accent-[#315EFB]"
-                        />
-                      </div>
+                      {!style.maskAutoSize && (
+                        <>
+                          <div>
+                            <Label>Rộng cố định (%)</Label>
+                            <Input
+                              type="number"
+                              min={20}
+                              max={100}
+                              value={style.maskFixedWidthPct ?? 86}
+                              onChange={(e) =>
+                                update({ maskFixedWidthPct: Math.max(20, Math.min(100, Number(e.target.value) || 86)) })
+                              }
+                            />
+                          </div>
+                          <div>
+                            <Label>Cao cố định (px)</Label>
+                            <Input
+                              type="number"
+                              min={28}
+                              max={300}
+                              value={style.maskFixedHeightPx ?? 64}
+                              onChange={(e) =>
+                                update({ maskFixedHeightPx: Math.max(28, Math.min(300, Number(e.target.value) || 64)) })
+                              }
+                            />
+                          </div>
+                        </>
+                      )}
                     </>
                   )}
-                </>
-              )}
-            </div>
+
+                  {bgMode === 'box' && (
+                    <>
+                      <div className="flex items-center justify-between border-t border-[#1E2330] pt-2.5 sm:col-span-2">
+                        <span className="text-[11px] text-slate-300">Nền riêng cho dòng phụ (song ngữ)</span>
+                        <Switch
+                          checked={style.bilingualSeparateBg}
+                          onChange={(checked) => update({ bilingualSeparateBg: checked }, true, true)}
+                        />
+                      </div>
+                      {style.bilingualSeparateBg && (
+                        <>
+                          <div>
+                            <Label>Màu nền dòng phụ</Label>
+                            <div className="flex items-center gap-2">
+                              <Input
+                                type="color"
+                                className="h-8 w-11 p-0.5"
+                                value={style.secondaryBgColorHex}
+                                onChange={(e) => update({ secondaryBgColorHex: e.target.value })}
+                              />
+                              <Input
+                                className="h-8 flex-1 font-mono text-[11px]"
+                                value={style.secondaryBgColorHex}
+                                onChange={(e) => update({ secondaryBgColorHex: e.target.value })}
+                              />
+                            </div>
+                          </div>
+                          <SliderRow
+                            label="Độ đậm nền dòng phụ"
+                            valueText={`${Math.round(style.secondaryBgOpacity * 100)}%`}
+                            min={0}
+                            max={1}
+                            step={0.05}
+                            value={style.secondaryBgOpacity}
+                            onChange={(v) => update({ secondaryBgOpacity: v })}
+                          />
+                        </>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>
 
-      {/* 1.4 Vị trí & bố cục */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+      {/* Position */}
+      <div className="grid grid-cols-1 gap-3 rounded-xl border border-[#232734] bg-[#0E1016] p-3.5 sm:grid-cols-2">
         <div>
-          <Label>Vị trí theo chiều dọc</Label>
+          <Label>Vị trí dọc</Label>
           <div className="grid grid-cols-3 gap-1">
             {(
               [
-                ['top', 'Phía trên'],
-                ['middle', 'Chính giữa'],
+                ['top', 'Trên'],
+                ['middle', 'Giữa'],
                 ['bottom', 'Dưới'],
               ] as Array<[VerticalPos, string]>
             ).map(([val, lbl]) => (
@@ -684,7 +668,7 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
                 key={val}
                 type="button"
                 onClick={() => update({ verticalPos: val, posX: null, posY: null }, true, true)}
-                className={`rounded-md border py-1.5 text-[11px] font-medium ${
+                className={`rounded-md border py-1.5 text-[11px] font-medium transition-colors ${
                   style.verticalPos === val && style.posY == null
                     ? 'border-[#315EFB] bg-[#315EFB]/20 text-white'
                     : 'border-[#252B3B] bg-[#0B0C10] text-slate-400 hover:text-white'
@@ -697,7 +681,7 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
         </div>
 
         <div>
-          <Label>Căn lề ngang</Label>
+          <Label>Căn ngang</Label>
           <div className="grid grid-cols-3 gap-1">
             {(
               [
@@ -710,7 +694,7 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
                 key={val}
                 type="button"
                 onClick={() => update({ horizontalAlign: val }, true, true)}
-                className={`rounded-md border py-1.5 text-[11px] font-medium ${
+                className={`rounded-md border py-1.5 text-[11px] font-medium transition-colors ${
                   style.horizontalAlign === val
                     ? 'border-[#315EFB] bg-[#315EFB]/20 text-white'
                     : 'border-[#252B3B] bg-[#0B0C10] text-slate-400 hover:text-white'
@@ -721,67 +705,103 @@ export const SubtitleStyleEditor: React.FC<Props> = ({
             ))}
           </div>
         </div>
+      </div>
 
-        <div>
-          <Label>Khoảng cách cạnh dọc ({style.marginV}px) / ngang ({style.marginH}px)</Label>
-          <div className="grid grid-cols-2 gap-2">
-            <input
-              type="range"
+      {/* Collapsible Advanced Settings */}
+      <div className="rounded-xl border border-[#232734] bg-[#0E1016]">
+        <button
+          type="button"
+          onClick={() => setAdvancedOpen((v) => !v)}
+          className="flex w-full items-center justify-between px-3.5 py-2.5 text-[11px] font-medium text-slate-300 transition-colors hover:text-white"
+        >
+          <span>Tùy chọn nâng cao (Viền, bóng, song ngữ, khoảng cách)</span>
+          {advancedOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+        </button>
+
+        {advancedOpen && (
+          <div className="grid grid-cols-1 gap-3 border-t border-[#1E2330] p-3.5 sm:grid-cols-2">
+            <SliderRow
+              label="Độ dày viền"
+              valueText={`${style.outlineWidth}px`}
+              min={0}
+              max={6}
+              step={0.5}
+              value={style.outlineWidth}
+              onChange={(v) => update({ outlineWidth: v })}
+            />
+            <SliderRow
+              label="Độ bóng đổ"
+              valueText={`${style.shadowDepth}`}
+              min={0}
+              max={5}
+              step={0.5}
+              value={style.shadowDepth}
+              onChange={(v) => update({ shadowDepth: v })}
+            />
+            <SliderRow
+              label="Cách cạnh dọc"
+              valueText={`${style.marginV}px`}
               min={4}
               max={180}
               value={style.marginV}
-              onChange={(e) => update({ marginV: Number(e.target.value) })}
-              className="accent-[#315EFB]"
+              onChange={(v) => update({ marginV: v })}
             />
-            <input
-              type="range"
+            <SliderRow
+              label="Cách cạnh ngang"
+              valueText={`${style.marginH}px`}
               min={4}
               max={150}
               value={style.marginH}
-              onChange={(e) => update({ marginH: Number(e.target.value) })}
-              className="accent-[#315EFB]"
+              onChange={(v) => update({ marginH: v })}
             />
-          </div>
-        </div>
-
-        <div>
-          <Label>Giãn dòng ({style.lineSpacing.toFixed(2)}) &amp; Độ rộng tối đa ({style.maxWidthPercent}%)</Label>
-          <div className="grid grid-cols-2 gap-2">
-            <input
-              type="range"
+            <SliderRow
+              label="Giãn dòng"
+              valueText={style.lineSpacing.toFixed(2)}
               min={1.0}
               max={2.0}
               step={0.05}
               value={style.lineSpacing}
-              onChange={(e) => update({ lineSpacing: Number(e.target.value) })}
-              className="accent-[#315EFB]"
+              onChange={(v) => update({ lineSpacing: v })}
             />
-            <input
-              type="range"
+            <SliderRow
+              label="Độ rộng chữ tối đa"
+              valueText={`${style.maxWidthPercent}%`}
               min={40}
               max={100}
               step={2}
               value={style.maxWidthPercent}
-              onChange={(e) => update({ maxWidthPercent: Number(e.target.value), maskMaxWidthPct: Number(e.target.value) })}
-              className="accent-[#315EFB]"
+              onChange={(v) => update({ maxWidthPercent: v, maskMaxWidthPct: v })}
             />
+
+            <div>
+              <Label>Màu chữ dòng phụ (song ngữ)</Label>
+              <div className="flex items-center gap-2">
+                <Input
+                  type="color"
+                  className="h-8 w-11 p-0.5"
+                  value={style.secondaryTextColorHex}
+                  onChange={(e) => update({ secondaryTextColorHex: e.target.value })}
+                />
+                <Input
+                  className="h-8 flex-1 font-mono text-[11px]"
+                  value={style.secondaryTextColorHex}
+                  onChange={(e) => update({ secondaryTextColorHex: e.target.value })}
+                />
+              </div>
+            </div>
+
+            <div>
+              <Label>Thứ tự dòng song ngữ</Label>
+              <Select
+                value={style.bilingualOrder}
+                onChange={(e) => update({ bilingualOrder: e.target.value as BilingualOrder }, false, true)}
+              >
+                <option value="translated_first">Tiếng Việt trên — Gốc dưới</option>
+                <option value="original_first">Gốc trên — Tiếng Việt dưới</option>
+              </Select>
+            </div>
           </div>
-        </div>
-
-        <div className="sm:col-span-2">
-          <Label>Thứ tự dòng khi hiển thị Song ngữ</Label>
-          <Select
-            value={style.bilingualOrder}
-            onChange={(e) => update({ bilingualOrder: e.target.value as BilingualOrder }, false, true)}
-          >
-            <option value="translated_first">Bản dịch Tiếng Việt ở trên — Bản gốc ở dưới</option>
-            <option value="original_first">Bản gốc ở trên — Bản dịch Tiếng Việt ở dưới</option>
-          </Select>
-        </div>
-      </div>
-
-      <div className="text-[11px] text-slate-500">
-        Mọi thay đổi được đồng bộ tức thì lên Video Preview, chế độ Toàn màn hình, file ASS và video burn-in khi xuất.
+        )}
       </div>
     </div>
   )

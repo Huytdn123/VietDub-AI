@@ -69,6 +69,12 @@ import { RetranslateModal } from '../components/editor/RetranslateModal'
 import { VideoSubtitlePreview } from '../components/editor/VideoSubtitlePreview'
 import { SubtitleStyleEditor } from '../components/editor/SubtitleStyleEditor'
 
+const SUPPORTS_FIELD_SIZING =
+  typeof window !== 'undefined' &&
+  typeof CSS !== 'undefined' &&
+  typeof CSS.supports === 'function' &&
+  CSS.supports('field-sizing', 'content')
+
 const AutoResizeTextarea: React.FC<{
   value: string
   onChange: (val: string) => void
@@ -78,6 +84,7 @@ const AutoResizeTextarea: React.FC<{
 }> = ({ value, onChange, onFocus, placeholder, className = '' }) => {
   const ref = useRef<HTMLTextAreaElement | null>(null)
   useLayoutEffect(() => {
+    if (SUPPORTS_FIELD_SIZING) return
     const el = ref.current
     if (!el) return
     el.style.height = 'auto'
@@ -91,10 +98,204 @@ const AutoResizeTextarea: React.FC<{
       onFocus={onFocus}
       onChange={(e) => onChange(e.target.value)}
       placeholder={placeholder}
-      className={`w-full overflow-hidden resize-none rounded-lg border border-[#232734] bg-[#0B0C10]/85 px-2.5 py-1.5 text-xs leading-relaxed text-white focus:border-[#315EFB] focus:outline-none ${className}`}
+      className={`auto-resize-ta w-full overflow-hidden resize-none rounded-lg border border-[#232734] bg-[#0B0C10]/85 px-2.5 py-1.5 text-xs leading-relaxed text-white focus:border-[#315EFB] focus:outline-none ${className}`}
     />
   )
 }
+
+interface SegmentCardActions {
+  registerRef: (id: string, el: HTMLDivElement | null) => void
+  selectAndJump: (seg: SubtitleSegment) => void
+  setDraftStart: (v: string) => void
+  setDraftEnd: (v: string) => void
+  commitTimeEdits: (seg: SubtitleSegment) => void
+  openRetranslate: (seg: SubtitleSegment) => void
+  toggleHistory: (id: string) => void
+  splitSegment: (seg: SubtitleSegment) => void
+  mergeWithNext: (seg: SubtitleSegment) => void
+  deleteSegment: (id: string) => void
+  fieldEdit: (id: string, field: 'original_text' | 'translated_text', value: string) => void
+  focusTranslation: (id: string, currentVal: string) => void
+  restoreTranslation: (id: string) => void
+}
+
+interface SegmentCardProps {
+  seg: SubtitleSegment
+  isSelected: boolean
+  isCurrent: boolean
+  isHistoryOpen: boolean
+  draftStart: string
+  draftEnd: string
+  maxLinesLimit: number
+  maxCharsLimit: number
+  targetCpsMax: number
+  initialTransValue?: string
+  historyItems?: Array<{ id: string; summary: string; created_at: string }>
+  actionsRef: React.RefObject<SegmentCardActions>
+}
+
+const SubtitleSegmentCard = React.memo<SegmentCardProps>(
+  ({
+    seg,
+    isSelected,
+    isCurrent,
+    isHistoryOpen,
+    draftStart,
+    draftEnd,
+    maxLinesLimit,
+    maxCharsLimit,
+    targetCpsMax,
+    initialTransValue,
+    historyItems,
+    actionsRef,
+  }) => {
+    const metrics = useMemo(
+      () => computeTextMetrics(seg.translated_text, seg.start_seconds, seg.end_seconds),
+      [seg.translated_text, seg.start_seconds, seg.end_seconds]
+    )
+    const cpsAlert = metrics.cps > targetCpsMax
+    const lineAlert = metrics.lineCount > maxLinesLimit || metrics.maxLineChars > maxCharsLimit
+    const showRestore = initialTransValue !== undefined && initialTransValue !== seg.translated_text
+
+    return (
+      <div
+        ref={(el) => actionsRef.current.registerRef(seg.id, el)}
+        onClick={() => actionsRef.current.selectAndJump(seg)}
+        className={`cursor-pointer rounded-xl border p-3 transition-colors ${
+          isSelected
+            ? 'border-[#315EFB] bg-[#315EFB]/12'
+            : isCurrent
+              ? 'subtitle-card-cv border-emerald-500/40 bg-emerald-500/5'
+              : 'subtitle-card-cv border-[#232734] bg-[#12141B] hover:border-[#32384B]'
+        }`}
+      >
+        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-mono font-semibold text-[#7BA0FF]">#{seg.segment_index}</span>
+            {isSelected ? (
+              <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                <Input
+                  className="h-6 w-24 font-mono text-[10px]"
+                  value={draftStart}
+                  onChange={(e) => actionsRef.current.setDraftStart(e.target.value)}
+                  onBlur={() => actionsRef.current.commitTimeEdits(seg)}
+                />
+                <span className="text-slate-500">→</span>
+                <Input
+                  className="h-6 w-24 font-mono text-[10px]"
+                  value={draftEnd}
+                  onChange={(e) => actionsRef.current.setDraftEnd(e.target.value)}
+                  onBlur={() => actionsRef.current.commitTimeEdits(seg)}
+                />
+              </div>
+            ) : (
+              <span className="font-mono text-slate-300">
+                {formatTimecode(seg.start_seconds)} → {formatTimecode(seg.end_seconds)}
+              </span>
+            )}
+            {isCurrent && <Badge tone="success">Đang phát</Badge>}
+            {isSelected && <Badge tone="accent">Đang chọn</Badge>}
+            <Badge tone="neutral">{metrics.duration.toFixed(2)}s</Badge>
+            <Badge tone={lineAlert ? 'warning' : 'neutral'}>
+              {metrics.lineCount}d · {metrics.maxLineChars}/{maxCharsLimit}kt
+            </Badge>
+            <Badge tone={cpsAlert ? 'danger' : 'neutral'}>{metrics.cps} CPS</Badge>
+            {seg.original_text && !seg.translated_text && <Badge tone="danger">Thiếu bản dịch</Badge>}
+          </div>
+
+          <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              onClick={() => actionsRef.current.openRetranslate(seg)}
+              className="rounded p-1 text-slate-400 hover:bg-[#1E2330] hover:text-[#7BA0FF]"
+              title="Dịch lại câu này (Đổi Model)"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => actionsRef.current.toggleHistory(seg.id)}
+              className="rounded p-1 text-slate-400 hover:bg-[#1E2330] hover:text-white"
+              title="Xem lịch sử câu này"
+            >
+              <History className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => actionsRef.current.splitSegment(seg)}
+              className="rounded p-1 text-slate-400 hover:bg-[#1E2330] hover:text-white"
+              title="Tách thành 2 câu"
+            >
+              <Scissors className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => actionsRef.current.mergeWithNext(seg)}
+              className="rounded p-1 text-slate-400 hover:bg-[#1E2330] hover:text-white"
+              title="Gộp với câu tiếp theo"
+            >
+              <Merge className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => actionsRef.current.deleteSegment(seg.id)}
+              className="rounded p-1 text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
+              title="Xóa câu này"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2 md:grid-cols-2 text-xs" onClick={(e) => e.stopPropagation()}>
+          <div>
+            <AutoResizeTextarea
+              value={seg.original_text}
+              onChange={(val) => actionsRef.current.fieldEdit(seg.id, 'original_text', val)}
+              placeholder="(Văn bản gốc...)"
+              className="bg-[#0B0C10]/70 text-slate-200"
+            />
+          </div>
+          <div>
+            <AutoResizeTextarea
+              value={seg.translated_text}
+              onFocus={() => actionsRef.current.focusTranslation(seg.id, seg.translated_text)}
+              onChange={(val) => actionsRef.current.fieldEdit(seg.id, 'translated_text', val)}
+              placeholder="(Nhập bản dịch tiếng Việt trực tiếp...)"
+            />
+          </div>
+        </div>
+
+        {showRestore && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]" onClick={(e) => e.stopPropagation()}>
+            <Button size="sm" variant="ghost" onClick={() => actionsRef.current.restoreTranslation(seg.id)}>
+              <RotateCcw className="h-3 w-3" /> Khôi phục
+            </Button>
+          </div>
+        )}
+
+        {isHistoryOpen && (
+          <div
+            className="mt-2 space-y-1 rounded border border-[#232734] bg-[#0B0C10] p-2 text-[11px]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="font-medium text-slate-300">Lịch sử liên quan câu #{seg.segment_index}:</div>
+            {!historyItems || historyItems.length === 0 ? (
+              <div className="text-slate-500">Chưa có lịch sử riêng cho câu này.</div>
+            ) : (
+              historyItems.slice(0, 8).map((h) => (
+                <div key={h.id} className="flex items-center justify-between text-slate-300">
+                  <span>{h.summary}</span>
+                  <span className="text-[10px] text-slate-500">{formatRelativeDate(h.created_at)}</span>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+      </div>
+    )
+  }
+)
 
 export function SubtitleEditorPage() {
   const { projectId: routeProjectId } = useParams()
@@ -115,16 +316,15 @@ export function SubtitleEditorPage() {
     enabled: Boolean(activeProjectId),
   })
 
-  const { data: dubbingInfo } = useQuery({
-    queryKey: ['dubbing-project', activeProjectId],
-    queryFn: () => api.getProjectDubbing(activeProjectId),
+  const { data: dubbingSummary } = useQuery({
+    queryKey: ['dubbing-summary', activeProjectId],
+    queryFn: () => api.getProjectDubbingSummary(activeProjectId),
     enabled: Boolean(activeProjectId),
     retry: false,
   })
-  const hasAnyDubbedSeg =
-    (dubbingInfo?.counts?.completed ?? 0) > 0 || Boolean(dubbingInfo?.segments?.some((s) => s.has_audio))
-  const dubMixedAvailable = Boolean(dubbingInfo?.dubbing_project?.mixed_audio_available && hasAnyDubbedSeg)
-  const dubSourceMode = dubbingInfo?.dubbing_project?.mix_settings?.source_mode || 'vocal_removed_bg'
+  const hasAnyDubbedSeg = Boolean(dubbingSummary?.has_any_dubbed_audio)
+  const dubMixedAvailable = Boolean(dubbingSummary?.mixed_audio_available && hasAnyDubbedSeg)
+  const dubSourceMode = dubbingSummary?.source_mode || 'vocal_removed_bg'
   const [dubDemoActive, setDubDemoActive] = useState(false)
   const [dubAudioBust, setDubAudioBust] = useState(0)
   const [remuxingTtsOnly, setRemuxingTtsOnly] = useState(false)
@@ -231,6 +431,7 @@ export function SubtitleEditorPage() {
   const styleSaveTimerRef = useRef<number | null>(null)
   const shortcutConfig = useMemo(() => mergeShortcutConfig(appSettings), [appSettings])
   const [volumePct, setVolumePct] = useState(100)
+  const [isMuted, setIsMuted] = useState(false)
 
   const effectiveDuration = Math.max(1, duration || (segments[segments.length - 1]?.end_seconds ?? 60))
 
@@ -255,13 +456,14 @@ export function SubtitleEditorPage() {
     const video = videoRef.current
     if (!dubDemoActive || !dubMixedAvailable) {
       if (audio) audio.pause()
-      if (video) video.muted = false
+      if (video) video.muted = isMuted
       return
     }
     if (video) {
       video.muted = true
     }
     if (!audio) return
+    audio.muted = isMuted
     audio.volume = Math.max(0, Math.min(1, volumePct / 100))
     if (Math.abs(audio.currentTime - currentTime) > 0.35) {
       audio.currentTime = currentTime
@@ -271,7 +473,7 @@ export function SubtitleEditorPage() {
     } else {
       audio.pause()
     }
-  }, [dubDemoActive, dubMixedAvailable, isPlaying, currentTime, volumePct])
+  }, [dubDemoActive, dubMixedAvailable, isPlaying, currentTime, volumePct, isMuted])
 
   const isBurnedInOcrProject = useMemo(
     () =>
@@ -968,6 +1170,36 @@ export function SubtitleEditorPage() {
     e.target.value = ''
   }
 
+  const cardActionsRef = useRef<SegmentCardActions>(null!)
+  cardActionsRef.current = {
+    registerRef: (id, el) => {
+      segmentCardRefs.current[id] = el
+    },
+    selectAndJump,
+    setDraftStart,
+    setDraftEnd,
+    commitTimeEdits,
+    openRetranslate: async (seg) => {
+      await handleManualSaveAll()
+      setRetranslateConfig({ scope: 'selected', segs: [seg] })
+      setRetranslateOpen(true)
+    },
+    toggleHistory: (id) => setOpenSegHistoryId((prev) => (prev === id ? null : id)),
+    splitSegment: handleSplitSegment,
+    mergeWithNext: handleMergeWithNext,
+    deleteSegment: handleDeleteSegment,
+    fieldEdit: handleFieldEdit,
+    focusTranslation: (id, currentVal) => {
+      if (!(id in initialTransRef.current)) {
+        initialTransRef.current[id] = currentVal
+      }
+    },
+    restoreTranslation: (id) => {
+      const origVal = initialTransRef.current[id]
+      if (origVal !== undefined) handleFieldEdit(id, 'translated_text', origVal)
+    },
+  }
+
   const videoUrl = activeProject?.media ? `/api/projects/${activeProject.id}/video` : null
 
   return (
@@ -1002,6 +1234,7 @@ export function SubtitleEditorPage() {
                   await api.activateTrack(activeProjectId, nextTrackId)
                   await Promise.all([
                     qc.invalidateQueries({ queryKey: ['subtitles', activeProjectId] }),
+                    qc.invalidateQueries({ queryKey: ['dubbing-summary', activeProjectId] }),
                     qc.invalidateQueries({ queryKey: ['dubbing-project', activeProjectId] }),
                     qc.invalidateQueries({ queryKey: ['projects'] }),
                   ])
@@ -1282,6 +1515,8 @@ export function SubtitleEditorPage() {
             videoRef={videoRef}
             videoUrl={videoUrl}
             segments={segments}
+            muted={isMuted}
+            onToggleMute={() => setIsMuted((v) => !v)}
             selectedSegment={selectedSegment}
             currentTime={currentTime}
             onTimeUpdate={setCurrentTime}
@@ -1376,13 +1611,17 @@ export function SubtitleEditorPage() {
                         if (!activeProjectId) return
                         setRemuxingTtsOnly(true)
                         try {
-                          const prevMix = dubbingInfo?.dubbing_project?.mix_settings || {}
+                          const fullDub = await api.getProjectDubbing(activeProjectId)
+                          const prevMix = fullDub?.dubbing_project?.mix_settings || {}
                           await api.updateProjectDubbingSettings(activeProjectId, {
                             mix_settings: { ...prevMix, source_mode: 'vocal_removed_bg' },
                           })
                           await api.mixProjectDubbing(activeProjectId)
                           setTimeout(async () => {
-                            await qc.invalidateQueries({ queryKey: ['dubbing-project', activeProjectId] })
+                            await Promise.all([
+                              qc.invalidateQueries({ queryKey: ['dubbing-summary', activeProjectId] }),
+                              qc.invalidateQueries({ queryKey: ['dubbing-project', activeProjectId] }),
+                            ])
                             setDubAudioBust(Date.now())
                             setRemuxingTtsOnly(false)
                             setSuccessNotice('Đã trộn lại: tách giọng gốc, chỉ giữ nhạc nền/SFX và giọng lồng tiếng.')
@@ -1569,16 +1808,11 @@ export function SubtitleEditorPage() {
 
           {rightPanel === 'style' ? (
             <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-4">
-              <div className="mb-3 flex items-center justify-between border-b border-[#232734] pb-2">
-                <span className="text-sm font-semibold text-white">Tùy chỉnh giao diện phụ đề</span>
-                <Button size="sm" variant="outline" onClick={() => setRightPanel('subtitles')}>
-                  <ChevronLeft className="h-3.5 w-3.5" /> Quay lại danh sách phụ đề
-                </Button>
-              </div>
               <SubtitleStyleEditor
                 style={segmentEditorStyleInfo.style}
                 onChange={handleStyleChange}
                 onReset={handleResetStyle}
+                onBack={() => setRightPanel('subtitles')}
                 saveStatus={styleSaveStatus}
                 selectedSegment={selectedSegment}
                 applyScope={styleScope}
@@ -1658,171 +1892,27 @@ export function SubtitleEditorPage() {
                 {filteredSegments.map((seg) => {
                   const isSelected = seg.id === selectedId
                   const isCurrent = activeCueAtPlayhead?.id === seg.id
-                  const metrics = computeTextMetrics(seg.translated_text, seg.start_seconds, seg.end_seconds)
-                  const cpsAlert = metrics.cps > targetCpsMax
-                  const lineAlert = metrics.lineCount > maxLinesLimit || metrics.maxLineChars > maxCharsLimit
+                  const isHistoryOpen = openSegHistoryId === seg.id
+                  const historyItems = isHistoryOpen
+                    ? changeHistory.filter((h) => h.summary.includes(`#${seg.segment_index}`))
+                    : undefined
 
                   return (
-                    <div
+                    <SubtitleSegmentCard
                       key={seg.id}
-                      ref={(el) => {
-                        segmentCardRefs.current[seg.id] = el
-                      }}
-                      onClick={() => selectAndJump(seg)}
-                      className={`cursor-pointer rounded-xl border p-3 transition-colors ${
-                        isSelected
-                          ? 'border-[#315EFB] bg-[#315EFB]/12'
-                          : isCurrent
-                            ? 'border-emerald-500/40 bg-emerald-500/5'
-                            : 'border-[#232734] bg-[#12141B] hover:border-[#32384B]'
-                      }`}
-                    >
-                      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-mono font-semibold text-[#7BA0FF]">#{seg.segment_index}</span>
-                          {isSelected ? (
-                            <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                              <Input
-                                className="h-6 w-24 font-mono text-[10px]"
-                                value={draftStart}
-                                onChange={(e) => setDraftStart(e.target.value)}
-                                onBlur={() => commitTimeEdits(seg)}
-                              />
-                              <span className="text-slate-500">→</span>
-                              <Input
-                                className="h-6 w-24 font-mono text-[10px]"
-                                value={draftEnd}
-                                onChange={(e) => setDraftEnd(e.target.value)}
-                                onBlur={() => commitTimeEdits(seg)}
-                              />
-                            </div>
-                          ) : (
-                            <span className="font-mono text-slate-300">
-                              {formatTimecode(seg.start_seconds)} → {formatTimecode(seg.end_seconds)}
-                            </span>
-                          )}
-                          {isCurrent && <Badge tone="success">Đang phát</Badge>}
-                          {isSelected && <Badge tone="accent">Đang chọn</Badge>}
-                          <Badge tone="neutral">{metrics.duration.toFixed(2)}s</Badge>
-                          <Badge tone={lineAlert ? 'warning' : 'neutral'}>
-                            {metrics.lineCount}d · {metrics.maxLineChars}/{maxCharsLimit}kt
-                          </Badge>
-                          <Badge tone={cpsAlert ? 'danger' : 'neutral'}>{metrics.cps} CPS</Badge>
-                          {seg.original_text && !seg.translated_text && (
-                            <Badge tone="danger">Thiếu bản dịch</Badge>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              await handleManualSaveAll()
-                              setRetranslateConfig({ scope: 'selected', segs: [seg] })
-                              setRetranslateOpen(true)
-                            }}
-                            className="rounded p-1 text-slate-400 hover:bg-[#1E2330] hover:text-[#7BA0FF]"
-                            title="Dịch lại câu này (Đổi Model)"
-                          >
-                            <Sparkles className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setOpenSegHistoryId((prev) => (prev === seg.id ? null : seg.id))}
-                            className="rounded p-1 text-slate-400 hover:bg-[#1E2330] hover:text-white"
-                            title="Xem lịch sử câu này"
-                          >
-                            <History className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleSplitSegment(seg)}
-                            className="rounded p-1 text-slate-400 hover:bg-[#1E2330] hover:text-white"
-                            title="Tách thành 2 câu"
-                          >
-                            <Scissors className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleMergeWithNext(seg)}
-                            className="rounded p-1 text-slate-400 hover:bg-[#1E2330] hover:text-white"
-                            title="Gộp với câu tiếp theo"
-                          >
-                            <Merge className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteSegment(seg.id)}
-                            className="rounded p-1 text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
-                            title="Xóa câu này"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-1 gap-2 md:grid-cols-2 text-xs" onClick={(e) => e.stopPropagation()}>
-                        <div>
-                          <AutoResizeTextarea
-                            value={seg.original_text}
-                            onChange={(val) => handleFieldEdit(seg.id, 'original_text', val)}
-                            placeholder="(Văn bản gốc...)"
-                            className="bg-[#0B0C10]/70 text-slate-200"
-                          />
-                        </div>
-                        <div>
-                          <AutoResizeTextarea
-                            value={seg.translated_text}
-                            onFocus={() => {
-                              if (!(seg.id in initialTransRef.current)) {
-                                initialTransRef.current[seg.id] = seg.translated_text
-                              }
-                            }}
-                            onChange={(val) => {
-                              if (!(seg.id in initialTransRef.current)) {
-                                initialTransRef.current[seg.id] = seg.translated_text
-                              }
-                              handleFieldEdit(seg.id, 'translated_text', val)
-                            }}
-                            placeholder="(Nhập bản dịch tiếng Việt trực tiếp...)"
-                          />
-                        </div>
-                      </div>
-
-                      {seg.id in initialTransRef.current && initialTransRef.current[seg.id] !== seg.translated_text && (
-                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]" onClick={(e) => e.stopPropagation()}>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            onClick={() => {
-                              const origVal = initialTransRef.current[seg.id]
-                              handleFieldEdit(seg.id, 'translated_text', origVal)
-                            }}
-                          >
-                            <RotateCcw className="h-3 w-3" /> Khôi phục
-                          </Button>
-                        </div>
-                      )}
-
-                      {openSegHistoryId === seg.id && (
-                        <div className="mt-2 space-y-1 rounded border border-[#232734] bg-[#0B0C10] p-2 text-[11px]" onClick={(e) => e.stopPropagation()}>
-                          <div className="font-medium text-slate-300">Lịch sử liên quan câu #{seg.segment_index}:</div>
-                          {changeHistory.filter((h) => h.summary.includes(`#${seg.segment_index}`)).length === 0 ? (
-                            <div className="text-slate-500">Chưa có lịch sử riêng cho câu này.</div>
-                          ) : (
-                            changeHistory
-                              .filter((h) => h.summary.includes(`#${seg.segment_index}`))
-                              .slice(0, 8)
-                              .map((h) => (
-                                <div key={h.id} className="flex items-center justify-between text-slate-300">
-                                  <span>{h.summary}</span>
-                                  <span className="text-[10px] text-slate-500">{formatRelativeDate(h.created_at)}</span>
-                                </div>
-                              ))
-                          )}
-                        </div>
-                      )}
-                    </div>
+                      seg={seg}
+                      isSelected={isSelected}
+                      isCurrent={isCurrent}
+                      isHistoryOpen={isHistoryOpen}
+                      draftStart={isSelected ? draftStart : ''}
+                      draftEnd={isSelected ? draftEnd : ''}
+                      maxLinesLimit={maxLinesLimit}
+                      maxCharsLimit={maxCharsLimit}
+                      targetCpsMax={targetCpsMax}
+                      initialTransValue={initialTransRef.current[seg.id]}
+                      historyItems={historyItems}
+                      actionsRef={cardActionsRef}
+                    />
                   )
                 })}
               </div>

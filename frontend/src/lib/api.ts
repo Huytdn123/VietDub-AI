@@ -679,7 +679,8 @@ export const api = {
 
   // Local-Only TTS & Dubbing APIs
   getDubbingEngines: () => apiFetch<any>('/api/dubbing/engines'),
-  getDubbingEnginesStatus: () => apiFetch<any>('/api/dubbing/engines/status'),
+  getDubbingEnginesStatus: (refresh = false) =>
+    apiFetch<any>(`/api/dubbing/engines/status${refresh ? '?refresh=true' : ''}`),
   installDubbingEngine: (engineId: string, body?: { precision?: 'int8' | 'fp32'; download_model?: boolean }) =>
     apiFetch<any>(`/api/dubbing/engines/${encodeURIComponent(engineId)}/install`, {
       method: 'POST',
@@ -745,6 +746,14 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  getProjectDubbingSummary: (projectId: string) =>
+    apiFetch<{
+      exists: boolean
+      has_any_dubbed_audio: boolean
+      mixed_audio_available: boolean
+      source_mode: string
+      counts: { total: number; completed: number; cached: number; pending: number; failed: number }
+    }>(`/api/projects/${projectId}/dubbing/summary`),
   getProjectDubbing: (projectId: string, trackId?: string) =>
     apiFetch<DubbingProjectState>(
       `/api/projects/${projectId}/dubbing${trackId ? `?track_id=${encodeURIComponent(trackId)}` : ''}`
