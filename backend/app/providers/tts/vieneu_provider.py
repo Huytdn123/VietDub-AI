@@ -46,7 +46,7 @@ class VieNeuTTSProvider(TTSProvider):
             supports_emotion_cues=True,
             supported_precisions=["int8", "fp32"],
             supported_languages=["vi", "en"],
-            description="Engine TTS tiếng Việt & song ngữ Anh-Việt chạy 100% ONNX CPU, 48 kHz, 25 giọng sẵn & clone giọng từ WAV nội bộ.",
+            description="Engine TTS tiếng Việt & song ngữ Anh-Việt chạy 100% ONNX CPU, 48 kHz, 10 giọng tuyển chọn (đủ 3 miền Bắc–Trung–Nam) & clone giọng từ WAV nội bộ.",
             notes="Hỗ trợ [cười], [thở dài], [hắng giọng] thử nghiệm; không tự chuyển sang v3 Nano.",
         )
 

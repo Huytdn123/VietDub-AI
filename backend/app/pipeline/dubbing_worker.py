@@ -120,6 +120,13 @@ class DubbingJobManager:
                 pe.clear()
         self._executor.submit(self._run_safe, dubbing_job_id)
 
+    def ensure_ready(self) -> None:
+        """Re-open the executor if lifespan restarts within the same Python process."""
+        with self._lock:
+            if self._shutting_down:
+                self._shutting_down = False
+                self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vietdub-dubbing")
+
     def shutdown(self, timeout_sec: float = 5.0) -> bool:
         """Stop accepting new dubbing jobs, pause active jobs safely, wait up to timeout, and shut down executor."""
         log = logging.getLogger(__name__)

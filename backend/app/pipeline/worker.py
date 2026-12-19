@@ -201,6 +201,13 @@ class JobManager:
 
         self._executor.submit(self._run_job_safe, job_id, retry_failed_only, extra_options or {})
 
+    def ensure_ready(self) -> None:
+        """Re-open the executor if lifespan restarts within the same Python process."""
+        with self._lock:
+            if self._shutting_down:
+                self._shutting_down = False
+                self._executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="vietdub-job")
+
     def shutdown(self, timeout_sec: float = 5.0) -> bool:
         """Stop accepting new jobs, signal active jobs to pause, wait up to timeout, and shut down executor."""
         log = logging.getLogger(__name__)
@@ -3175,6 +3182,13 @@ class OcrPreviewManager:
             if project_id not in self._running_projects:
                 self._cancel_events.pop(project_id, None)
                 self._stop_reasons.pop(project_id, None)
+
+    def ensure_ready(self) -> None:
+        """Re-open the executor if lifespan restarts within the same Python process."""
+        with self._lock:
+            if self._shutting_down:
+                self._shutting_down = False
+                self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="vietdub-ocr-preview")
 
     def shutdown(self, timeout_sec: float = 5.0) -> bool:
         """Stop accepting new OCR preview jobs, signal pause, wait up to timeout, and shut down executor."""

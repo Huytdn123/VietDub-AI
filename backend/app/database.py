@@ -226,6 +226,37 @@ def _ensure_column_migrations(engine: Engine) -> None:
                             )
                 except Exception:
                     pass
+        if "provider_settings" in tbls:
+            # One-time voice library curation (25 -> 10 balanced voices); users can still restore any hidden voice.
+            row = conn.exec_driver_sql(
+                "SELECT value_json FROM provider_settings WHERE key = 'app_settings'"
+            ).fetchone()
+            if row and row[0]:
+                try:
+                    import json as _json
+
+                    from app.providers.tts.voice_registry import DEFAULT_DISABLED_VIENEU_VOICE_IDS
+
+                    cfg_obj = _json.loads(row[0])
+                    if isinstance(cfg_obj, dict):
+                        local_tts = cfg_obj.get("local_tts")
+                        if not isinstance(local_tts, dict):
+                            local_tts = {}
+                            cfg_obj["local_tts"] = local_tts
+                        if not local_tts.get("voice_curation_v1"):
+                            existing_disabled = [str(x) for x in (local_tts.get("disabled_voice_ids") or []) if x]
+                            merged_disabled = list(existing_disabled)
+                            for vid in DEFAULT_DISABLED_VIENEU_VOICE_IDS:
+                                if vid not in merged_disabled:
+                                    merged_disabled.append(vid)
+                            local_tts["disabled_voice_ids"] = merged_disabled
+                            local_tts["voice_curation_v1"] = True
+                            conn.exec_driver_sql(
+                                "UPDATE provider_settings SET value_json = :vj WHERE key = 'app_settings'",
+                                {"vj": _json.dumps(cfg_obj, ensure_ascii=False)},
+                            )
+                except Exception:
+                    pass
         if "projects" in tbls:
             rows = conn.exec_driver_sql("SELECT id, subtitle_style_json FROM projects").fetchall()
             for pid, raw_style in rows:

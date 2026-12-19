@@ -529,17 +529,15 @@ def update_speaker_mapping(
 def _curated_voice_catalog(provider_id: str) -> List[Dict[str, Any]]:
     return [
         {"voice_id": "Hải Đăng", "gender": "male", "accent": "Bắc", "style_tag": "tu_nhien"},
-        {"voice_id": "Trúc Ly", "gender": "female", "accent": "Bắc", "style_tag": "tu_nhien"},
-        {"voice_id": "Quang Sơn", "gender": "male", "accent": "Trung", "style_tag": "tu_nhien"},
-        {"voice_id": "Thùy Dung", "gender": "female", "accent": "Nam", "style_tag": "tin_tuc"},
         {"voice_id": "Thiện Minh", "gender": "male", "accent": "Bắc", "style_tag": "doc_truyen"},
+        {"voice_id": "Trúc Ly", "gender": "female", "accent": "Bắc", "style_tag": "tu_nhien"},
         {"voice_id": "Mai Anh", "gender": "female", "accent": "Bắc", "style_tag": "tin_tuc"},
-        {"voice_id": "Thái Sơn", "gender": "male", "accent": "Nam", "style_tag": "doc_truyen"},
+        {"voice_id": "Quang Sơn", "gender": "male", "accent": "Trung", "style_tag": "tu_nhien"},
         {"voice_id": "Ngọc Trân", "gender": "female", "accent": "Trung", "style_tag": "tu_nhien"},
-        {"voice_id": "Ngọc Huyền", "gender": "female", "accent": "Bắc", "style_tag": "tu_nhien"},
+        {"voice_id": "Thái Sơn", "gender": "male", "accent": "Nam", "style_tag": "doc_truyen"},
         {"voice_id": "Minh Triết", "gender": "male", "accent": "Nam", "style_tag": "tin_tuc"},
+        {"voice_id": "Thùy Dung", "gender": "female", "accent": "Nam", "style_tag": "tin_tuc"},
         {"voice_id": "Thục Đoan", "gender": "female", "accent": "Nam", "style_tag": "doc_truyen"},
-        {"voice_id": "Adam bựa", "gender": "male", "accent": "Bắc", "style_tag": "tu_nhien"},
     ]
 
 

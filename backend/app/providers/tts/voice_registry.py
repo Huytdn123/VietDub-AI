@@ -18,6 +18,40 @@ from app.security.validators import ValidationError, resolve_safe_path, sanitize
 
 ALLOWED_REF_AUDIO_EXTENSIONS = {".wav", ".mp3", ".m4a", ".flac", ".ogg"}
 
+# Curated balanced default preset set (10/25 VieNeu v3 Turbo voices):
+# 5 male / 5 female · 4 Bắc / 2 Trung / 4 Nam · Tự nhiên / Kể chuyện / Tin tức.
+CURATED_VIENEU_VOICE_IDS = (
+    "Hải Đăng",
+    "Thiện Minh",
+    "Trúc Ly",
+    "Mai Anh",
+    "Quang Sơn",
+    "Ngọc Trân",
+    "Thái Sơn",
+    "Minh Triết",
+    "Thùy Dung",
+    "Thục Đoan",
+)
+
+# Remaining 15 preset voices are hidden by default (can be restored via "Xem giọng đã ẩn").
+DEFAULT_DISABLED_VIENEU_VOICE_IDS = (
+    "Adam bựa",
+    "Thiền Tâm Đức",
+    "Ngọc Huyền",
+    "Minh Đức",
+    "Phạm Tuyên",
+    "Xuân Vĩnh",
+    "Thanh Bình",
+    "Ngọc Linh",
+    "Đoan Trang",
+    "Mỹ Duyên",
+    "Quỳnh Anh",
+    "Đức Trí",
+    "Kim Thanh",
+    "Adam",
+    "Quốc Tuấn",
+)
+
 
 def resolve_project_dubbing_paths(project_id: str) -> Dict[str, Path]:
     """Return validated per-project dubbing subdirectories under storage/dubbing/<project_id>/."""
@@ -316,16 +350,16 @@ def _static_curated_presets(engine_id: str) -> List[TTSVoiceProfile]:
     """Static curated metadata returned only before first HF model download completes."""
     if engine_id == "vieneu":
         presets = [
-            ("Hải Đăng", "male", "Bắc", 5, "Nam · Bắc · Phong cách tự nhiên (Mặc định)"),
-            ("Adam bựa", "male", "Bắc", 1, "Nam · Bắc · Phong cách tự nhiên"),
-            ("Trúc Ly", "female", "Bắc", 2, "Nữ · Bắc · Phong cách tự nhiên"),
-            ("Thiện Minh", "male", "Bắc", 3, "Nam · Bắc · Phong cách kể chuyện"),
-            ("Mai Anh", "female", "Bắc", 4, "Nữ · Bắc · Phong cách tin tức"),
-            ("Thùy Dung", "female", "Nam", 6, "Nữ · Nam · Phong cách tin tức"),
-            ("Thiền Tâm Đức", "male", "Bắc", 7, "Nam · Bắc · Phong cách kể chuyện"),
-            ("Ngọc Huyền", "female", "Bắc", 8, "Nữ · Bắc · Giọng đọc tự nhiên"),
-            ("Quang Sơn", "male", "Trung", 9, "Nam · Trung · Phong cách tự nhiên"),
-            ("Ngọc Trân", "female", "Trung", 10, "Nữ · Trung · Phong cách tự nhiên"),
+            ("Hải Đăng", "male", "Bắc", 1, "tu_nhien", "Nam · Bắc · Phong cách tự nhiên (Mặc định)"),
+            ("Thiện Minh", "male", "Bắc", 2, "doc_truyen", "Nam · Bắc · Phong cách kể chuyện"),
+            ("Trúc Ly", "female", "Bắc", 3, "tu_nhien", "Nữ · Bắc · Phong cách tự nhiên"),
+            ("Mai Anh", "female", "Bắc", 4, "tin_tuc", "Nữ · Bắc · Phong cách tin tức"),
+            ("Quang Sơn", "male", "Trung", 5, "tu_nhien", "Nam · Trung · Phong cách tự nhiên"),
+            ("Ngọc Trân", "female", "Trung", 6, "tu_nhien", "Nữ · Trung · Phong cách tự nhiên"),
+            ("Thái Sơn", "male", "Nam", 7, "doc_truyen", "Nam · Nam · Phong cách kể chuyện"),
+            ("Minh Triết", "male", "Nam", 8, "tin_tuc", "Nam · Nam · Phong cách tin tức"),
+            ("Thùy Dung", "female", "Nam", 9, "tin_tuc", "Nữ · Nam · Phong cách tin tức"),
+            ("Thục Đoan", "female", "Nam", 10, "doc_truyen", "Nữ · Nam · Phong cách kể chuyện"),
         ]
         return [
             TTSVoiceProfile(
@@ -339,8 +373,9 @@ def _static_curated_presets(engine_id: str) -> List[TTSVoiceProfile]:
                 model_version="v3-turbo",
                 description=desc,
                 featured_rank=rank,
+                style_tag=style_tag,
             )
-            for name, gender, accent, rank, desc in presets
+            for name, gender, accent, rank, style_tag, desc in presets
         ]
     return []
 
