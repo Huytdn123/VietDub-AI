@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 import threading
 import time
@@ -53,6 +54,7 @@ class DubbingJobManager:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._shutting_down = False
         self._cancel_events: Dict[str, threading.Event] = {}
         self._pause_events: Dict[str, threading.Event] = {}
         self._running_jobs: set[str] = set()
@@ -100,6 +102,9 @@ class DubbingJobManager:
         if local_tts_manager.get_status().get("state") == "PAUSED":
             local_tts_manager.resume()
         with self._lock:
+            if self._shutting_down:
+                logging.getLogger(__name__).warning("DubbingJobManager is shutting down; ignoring job %s.", dubbing_job_id)
+                return
             if dubbing_job_id in self._running_jobs:
                 return
             self._running_jobs.add(dubbing_job_id)
@@ -114,6 +119,43 @@ class DubbingJobManager:
             else:
                 pe.clear()
         self._executor.submit(self._run_safe, dubbing_job_id)
+
+    def shutdown(self, timeout_sec: float = 5.0) -> bool:
+        """Stop accepting new dubbing jobs, pause active jobs safely, wait up to timeout, and shut down executor."""
+        log = logging.getLogger(__name__)
+        with self._lock:
+            self._shutting_down = True
+            active_ids = list(self._running_jobs)
+            for jid in active_ids:
+                pe = self._pause_events.get(jid)
+                if pe is None:
+                    pe = threading.Event()
+                    self._pause_events[jid] = pe
+                pe.set()
+        if active_ids:
+            try:
+                local_tts_manager.cancel_current()
+            except Exception:
+                pass
+
+        deadline = time.monotonic() + max(0.0, timeout_sec)
+        while time.monotonic() < deadline:
+            with self._lock:
+                if not self._running_jobs:
+                    break
+            time.sleep(0.05)
+
+        with self._lock:
+            still_running = list(self._running_jobs)
+
+        drained = len(still_running) == 0
+        if not drained:
+            log.warning("DubbingJobManager shutdown timed out with %d job(s) still active: %s", len(still_running), still_running)
+        try:
+            self._executor.shutdown(wait=drained, cancel_futures=True)
+        except Exception as exc:
+            log.warning("DubbingJobManager executor shutdown warning: %s", exc)
+        return drained
 
     def pause_job(self, dubbing_job_id: str) -> Optional[Dict[str, Any]]:
         self._get_pause_event(dubbing_job_id).set()

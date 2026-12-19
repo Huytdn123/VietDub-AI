@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import logging
+import sqlite3
 from contextlib import contextmanager
-from typing import Generator
+from typing import Any, Generator
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import get_settings
+
+logger = logging.getLogger(__name__)
 
 
 class Base(DeclarativeBase):
@@ -63,16 +67,104 @@ def reset_database_engine() -> None:
     _SessionLocal = None
 
 
-def close_database_cleanly() -> None:
-    """Checkpoint WAL into the main SQLite file and dispose pooled connections on shutdown."""
+def close_database_cleanly(
+    *,
+    max_retries: int = 3,
+    retry_delay_sec: float = 0.25,
+) -> dict[str, Any]:
+    """Dispose pooled SQLAlchemy connections, then checkpoint WAL on a dedicated SQLite connection.
+
+    Returns a status dict: {ok, busy, log, checkpointed, error}.
+    Does not swallow exceptions silently and never manually deletes -wal/-shm files.
+    """
+    import time
+
     global _engine
-    if _engine is not None:
-        try:
-            with _engine.connect() as conn:
-                conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE);")
-        except Exception:
-            pass
+    db_path = None
+    if _engine is not None and _engine.url.database:
+        from pathlib import Path
+
+        db_path = Path(_engine.url.database)
+    else:
+        db_path = get_settings().resolved_database_path
+
+    # 1. Dispose all pooled SQLAlchemy connections before checkpointing so this process
+    #    holds zero active readers/writers against the WAL file.
     reset_database_engine()
+
+    if db_path is None or str(db_path) == ":memory:" or not db_path.is_file():
+        return {"ok": True, "busy": 0, "log": 0, "checkpointed": 0, "error": None}
+
+    last_result: dict[str, Any] = {
+        "ok": False,
+        "busy": -1,
+        "log": -1,
+        "checkpointed": -1,
+        "error": None,
+    }
+    attempts = max(1, int(max_retries))
+    for attempt in range(1, attempts + 1):
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+            row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+            if row is None or len(row) < 3:
+                last_result = {
+                    "ok": False,
+                    "busy": -1,
+                    "log": -1,
+                    "checkpointed": -1,
+                    "error": f"Unexpected wal_checkpoint result: {row!r}",
+                }
+                logger.error("SQLite WAL checkpoint returned unexpected result on attempt %d/%d: %r", attempt, attempts, row)
+            else:
+                busy, log_frames, checkpointed = int(row[0]), int(row[1]), int(row[2])
+                completed = busy == 0 and checkpointed >= log_frames
+                last_result = {
+                    "ok": completed,
+                    "busy": busy,
+                    "log": log_frames,
+                    "checkpointed": checkpointed,
+                    "error": None if completed else f"busy={busy}, log={log_frames}, checkpointed={checkpointed}",
+                }
+                if completed:
+                    logger.info(
+                        "SQLite WAL checkpoint completed (busy=%d, log=%d, checkpointed=%d, attempt=%d/%d).",
+                        busy,
+                        log_frames,
+                        checkpointed,
+                        attempt,
+                        attempts,
+                    )
+                    return last_result
+                logger.warning(
+                    "SQLite WAL checkpoint incomplete on attempt %d/%d (busy=%d, log=%d, checkpointed=%d).",
+                    attempt,
+                    attempts,
+                    busy,
+                    log_frames,
+                    checkpointed,
+                )
+        except Exception as exc:
+            last_result = {
+                "ok": False,
+                "busy": -1,
+                "log": -1,
+                "checkpointed": -1,
+                "error": str(exc),
+            }
+            logger.error("SQLite WAL checkpoint failed on attempt %d/%d: %s", attempt, attempts, exc)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception as close_exc:
+                    logger.warning("Failed to close SQLite checkpoint connection: %s", close_exc)
+        if attempt < attempts:
+            time.sleep(max(0.05, retry_delay_sec))
+
+    logger.error("SQLite WAL checkpoint did not complete cleanly after %d attempts: %s", attempts, last_result)
+    return last_result
 
 
 def _ensure_column_migrations(engine: Engine) -> None:

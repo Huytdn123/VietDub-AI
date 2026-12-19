@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import random
 import threading
 import time
@@ -122,6 +123,7 @@ class JobManager:
         self._lock = threading.Lock()
         self._slot_cv = threading.Condition()
         self._active_workers = 0
+        self._shutting_down = False
         self._cancel_events: Dict[str, threading.Event] = {}
         self._stop_reasons: Dict[str, str] = {}
         self._running_jobs: set[str] = set()
@@ -184,6 +186,9 @@ class JobManager:
         extra_options: Optional[Dict[str, Any]] = None,
     ) -> None:
         with self._lock:
+            if self._shutting_down:
+                logging.getLogger(__name__).warning("JobManager is shutting down; ignoring start for job %s.", job_id)
+                return
             if job_id in self._running_jobs:
                 return
             self._running_jobs.add(job_id)
@@ -195,6 +200,41 @@ class JobManager:
                 ev.clear()
 
         self._executor.submit(self._run_job_safe, job_id, retry_failed_only, extra_options or {})
+
+    def shutdown(self, timeout_sec: float = 5.0) -> bool:
+        """Stop accepting new jobs, signal active jobs to pause, wait up to timeout, and shut down executor."""
+        log = logging.getLogger(__name__)
+        with self._lock:
+            self._shutting_down = True
+            active_ids = list(self._running_jobs)
+            for jid in active_ids:
+                self._stop_reasons[jid] = "paused"
+                ev = self._cancel_events.get(jid)
+                if ev is None:
+                    ev = threading.Event()
+                    self._cancel_events[jid] = ev
+                ev.set()
+        with self._slot_cv:
+            self._slot_cv.notify_all()
+
+        deadline = time.monotonic() + max(0.0, timeout_sec)
+        while time.monotonic() < deadline:
+            with self._lock:
+                if not self._running_jobs:
+                    break
+            time.sleep(0.05)
+
+        with self._lock:
+            still_running = list(self._running_jobs)
+
+        drained = len(still_running) == 0
+        if not drained:
+            log.warning("JobManager shutdown timed out with %d job(s) still active: %s", len(still_running), still_running)
+        try:
+            self._executor.shutdown(wait=drained, cancel_futures=True)
+        except Exception as exc:
+            log.warning("JobManager executor shutdown warning: %s", exc)
+        return drained
 
     def pause_job(self, job_id: str) -> bool:
         with self._lock:
@@ -3019,6 +3059,7 @@ class OcrPreviewManager:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._shutting_down = False
         self._cancel_events: Dict[str, threading.Event] = {}
         self._stop_reasons: Dict[str, str] = {}
         self._running_projects: set[str] = set()
@@ -3040,6 +3081,9 @@ class OcrPreviewManager:
         sync: bool = False,
     ) -> None:
         with self._lock:
+            if self._shutting_down:
+                logging.getLogger(__name__).warning("OcrPreviewManager is shutting down; ignoring extraction for %s.", project_id)
+                return
             prev_ev = self._cancel_events.get(project_id)
             if prev_ev is not None:
                 self._stop_reasons[project_id] = "preempted"
@@ -3131,6 +3175,39 @@ class OcrPreviewManager:
             if project_id not in self._running_projects:
                 self._cancel_events.pop(project_id, None)
                 self._stop_reasons.pop(project_id, None)
+
+    def shutdown(self, timeout_sec: float = 5.0) -> bool:
+        """Stop accepting new OCR preview jobs, signal pause, wait up to timeout, and shut down executor."""
+        log = logging.getLogger(__name__)
+        with self._lock:
+            self._shutting_down = True
+            active_pids = list(self._running_projects)
+            for pid in active_pids:
+                self._stop_reasons[pid] = "paused"
+                ev = self._cancel_events.get(pid)
+                if ev is None:
+                    ev = threading.Event()
+                    self._cancel_events[pid] = ev
+                ev.set()
+
+        deadline = time.monotonic() + max(0.0, timeout_sec)
+        while time.monotonic() < deadline:
+            with self._lock:
+                if not self._running_projects:
+                    break
+            time.sleep(0.05)
+
+        with self._lock:
+            still_running = list(self._running_projects)
+
+        drained = len(still_running) == 0
+        if not drained:
+            log.warning("OcrPreviewManager shutdown timed out with %d task(s) still active: %s", len(still_running), still_running)
+        try:
+            self._executor.shutdown(wait=drained, cancel_futures=True)
+        except Exception as exc:
+            log.warning("OcrPreviewManager executor shutdown warning: %s", exc)
+        return drained
 
     def _run_safe(
         self,

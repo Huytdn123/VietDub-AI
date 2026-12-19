@@ -33,8 +33,10 @@ if (-not $ffmpegCmd) {
 }
 
 Write-Host "[3/4] Khoi dong Backend FastAPI (http://127.0.0.1:8000)..." -ForegroundColor Cyan
+$ShutdownToken = [guid]::NewGuid().ToString("N")
+$env:VIETDUB_SHUTDOWN_TOKEN = $ShutdownToken
 $backendProc = Start-Process -FilePath $VenvPython `
-    -ArgumentList "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000" `
+    -ArgumentList "run_server.py", "--host", "127.0.0.1", "--port", "8000" `
     -WorkingDirectory $BackendDir `
     -PassThru
 
@@ -54,6 +56,36 @@ Write-Host "  Backend API   : http://127.0.0.1:8000/docs" -ForegroundColor White
 Write-Host ""
 Write-Host "Nhan Ctrl+C hoac dong cua so nay de tat ca Backend va Frontend." -ForegroundColor Gray
 
+function Stop-BackendGracefully {
+    param(
+        [System.Diagnostics.Process]$Process,
+        [string]$Token,
+        [int]$TimeoutSeconds = 12
+    )
+    if (-not $Process -or $Process.HasExited) {
+        return
+    }
+    Write-Host "Dang gui yeu cau tat Backend an toan (checkpoint SQLite)..." -ForegroundColor Cyan
+    try {
+        Invoke-RestMethod `
+            -Uri "http://127.0.0.1:8000/api/health/shutdown" `
+            -Method Post `
+            -Headers @{ "X-Shutdown-Token" = $Token } `
+            -TimeoutSec 3 | Out-Null
+    }
+    catch {
+        Write-Warning "Khong gui duoc yeu cau HTTP shutdown ($($_.Exception.Message))."
+    }
+
+    if ($Process.WaitForExit($TimeoutSeconds * 1000)) {
+        Write-Host "Backend da tat an toan va dong SQLite thanh cong." -ForegroundColor Green
+    }
+    else {
+        Write-Warning "Backend chua tat sau ${TimeoutSeconds}s - buoc dong tien trinh."
+        Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
+    }
+}
+
 try {
     Start-Process "http://127.0.0.1:5173"
     Wait-Process -Id $frontendProc.Id
@@ -62,8 +94,7 @@ finally {
     if ($frontendProc -and -not $frontendProc.HasExited) {
         Stop-Process -Id $frontendProc.Id -Force -ErrorAction SilentlyContinue
     }
-    if ($backendProc -and -not $backendProc.HasExited) {
-        Stop-Process -Id $backendProc.Id -Force -ErrorAction SilentlyContinue
-    }
+    Stop-BackendGracefully -Process $backendProc -Token $ShutdownToken -TimeoutSeconds 12
+    Remove-Item Env:\VIETDUB_SHUTDOWN_TOKEN -ErrorAction SilentlyContinue
     Write-Host "Da tat VietDub AI." -ForegroundColor Yellow
 }

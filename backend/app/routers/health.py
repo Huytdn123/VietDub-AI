@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import hmac
 import importlib.util
+import os
+from typing import Callable, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -12,6 +15,14 @@ from app.providers.tts.local_tts_manager import local_tts_manager
 from app.security.secrets import get_gemini_key_status
 
 router = APIRouter(prefix="/api", tags=["health"])
+
+_shutdown_callback: Optional[Callable[[], None]] = None
+
+
+def register_shutdown_callback(cb: Optional[Callable[[], None]]) -> None:
+    """Register a server exit callback invoked by the loopback shutdown endpoint."""
+    global _shutdown_callback
+    _shutdown_callback = cb
 
 
 @router.get("/health")
@@ -50,3 +61,25 @@ def health_check(db: Session = Depends(get_db)):
             },
         },
     }
+
+
+@router.post("/health/shutdown")
+def request_graceful_shutdown(request: Request):
+    """Trigger graceful server shutdown (loopback-only, requires VIETDUB_SHUTDOWN_TOKEN)."""
+    expected = os.environ.get("VIETDUB_SHUTDOWN_TOKEN", "").strip()
+    if not expected:
+        raise HTTPException(status_code=403, detail="Graceful shutdown endpoint is disabled.")
+
+    client_host = request.client.host if request.client else ""
+    if client_host not in {"127.0.0.1", "::1", "localhost"}:
+        raise HTTPException(status_code=403, detail="Loopback requests only.")
+
+    provided = request.headers.get("X-Shutdown-Token", "").strip()
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=403, detail="Invalid shutdown token.")
+
+    if _shutdown_callback is None:
+        raise HTTPException(status_code=409, detail="Shutdown handler is not registered.")
+
+    _shutdown_callback()
+    return {"ok": True, "message": "Graceful shutdown initiated."}

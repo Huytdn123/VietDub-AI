@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -247,6 +249,7 @@ def build_export_qa_report(
 class ExportJobManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._shutting_down = False
         self._cancel_events: Dict[str, threading.Event] = {}
         self._running: set[str] = set()
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="vietdub-export")
@@ -273,6 +276,9 @@ class ExportJobManager:
 
     def start_export(self, export_job_id: str) -> None:
         with self._lock:
+            if self._shutting_down:
+                logging.getLogger(__name__).warning("ExportJobManager is shutting down; ignoring export %s.", export_job_id)
+                return
             if export_job_id in self._running:
                 return
             self._running.add(export_job_id)
@@ -282,6 +288,37 @@ class ExportJobManager:
             else:
                 ev.clear()
         self._executor.submit(self._run_safe, export_job_id)
+
+    def shutdown(self, timeout_sec: float = 5.0) -> bool:
+        """Stop accepting new exports, signal cancel on active exports, wait up to timeout, and shut down executor."""
+        log = logging.getLogger(__name__)
+        with self._lock:
+            self._shutting_down = True
+            for eid in list(self._running):
+                ev = self._cancel_events.get(eid)
+                if ev is None:
+                    ev = threading.Event()
+                    self._cancel_events[eid] = ev
+                ev.set()
+
+        deadline = time.monotonic() + max(0.0, timeout_sec)
+        while time.monotonic() < deadline:
+            with self._lock:
+                if not self._running:
+                    break
+            time.sleep(0.05)
+
+        with self._lock:
+            still_running = list(self._running)
+
+        drained = len(still_running) == 0
+        if not drained:
+            log.warning("ExportJobManager shutdown timed out with %d export(s) still active: %s", len(still_running), still_running)
+        try:
+            self._executor.shutdown(wait=drained, cancel_futures=True)
+        except Exception as exc:
+            log.warning("ExportJobManager executor shutdown warning: %s", exc)
+        return drained
 
     def cancel_export(self, export_job_id: str) -> bool:
         ev = self._get_cancel_event(export_job_id)
