@@ -753,6 +753,7 @@ export const api = {
       mixed_audio_available: boolean
       source_mode: string
       counts: { total: number; completed: number; cached: number; pending: number; failed: number }
+      dubbed_subtitle_segment_ids?: string[]
     }>(`/api/projects/${projectId}/dubbing/summary`),
   getProjectDubbing: (projectId: string, trackId?: string) =>
     apiFetch<DubbingProjectState>(

@@ -523,9 +523,11 @@ def get_project_dubbing_summary(
             "mixed_audio_available": False,
             "source_mode": "vocal_removed_bg",
             "counts": {"total": 0, "completed": 0, "cached": 0, "pending": 0, "failed": 0},
+            "dubbed_subtitle_segment_ids": [],
         }
     rows = db.execute(
         select(
+            DubbingSegment.subtitle_segment_id,
             DubbingSegment.generation_status,
             DubbingSegment.synced_audio_path,
             DubbingSegment.audio_asset_path,
@@ -539,15 +541,20 @@ def get_project_dubbing_summary(
         "failed": 0,
     }
     has_any_dubbed_audio = False
-    for st, synced_p, raw_p in rows:
+    dubbed_subtitle_segment_ids: List[str] = []
+    for sub_seg_id, st, synced_p, raw_p in rows:
         if st in {"COMPLETED", "SYNCED"}:
             counts["completed"] += 1
-            if not has_any_dubbed_audio and (synced_p or raw_p):
+            if synced_p or raw_p:
                 has_any_dubbed_audio = True
+                if sub_seg_id:
+                    dubbed_subtitle_segment_ids.append(sub_seg_id)
         elif st == "CACHED":
             counts["cached"] += 1
-            if not has_any_dubbed_audio and ((synced_p and Path(synced_p).is_file()) or (raw_p and Path(raw_p).is_file())):
+            if (synced_p and Path(synced_p).is_file()) or (raw_p and Path(raw_p).is_file()):
                 has_any_dubbed_audio = True
+                if sub_seg_id:
+                    dubbed_subtitle_segment_ids.append(sub_seg_id)
         elif st == "PENDING":
             counts["pending"] += 1
         elif st == "FAILED":
@@ -567,6 +574,7 @@ def get_project_dubbing_summary(
         "mixed_audio_available": mixed_available,
         "source_mode": str(mix_cfg.get("source_mode") or "vocal_removed_bg"),
         "counts": counts,
+        "dubbed_subtitle_segment_ids": dubbed_subtitle_segment_ids,
     }
 
 
@@ -745,6 +753,28 @@ def update_dubbing_segment(
             seg.generation_status = "PENDING"
         sync_subtitles_to_dubbing(db, dp)
     if payload.generation_status is not None:
+        if payload.generation_status == "SKIPPED":
+            dubbing_root = get_settings().dubbing_dir.resolve()
+            for p_attr in ("synced_audio_path", "audio_asset_path"):
+                raw_p = getattr(seg, p_attr, None)
+                if raw_p:
+                    try:
+                        p = Path(raw_p).resolve()
+                        if p.is_relative_to(dubbing_root) and p.is_file():
+                            other_ref = db.scalar(
+                                select(DubbingSegment.id).where(
+                                    DubbingSegment.id != seg.id,
+                                    (DubbingSegment.audio_asset_path == raw_p)
+                                    | (DubbingSegment.synced_audio_path == raw_p),
+                                )
+                            )
+                            if not other_ref:
+                                p.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                setattr(seg, p_attr, None)
+            seg.audio_duration_ms = None
+            seg.error_message = None
         seg.generation_status = payload.generation_status
     db.flush()
     return serialize_dubbing_segment(seg)

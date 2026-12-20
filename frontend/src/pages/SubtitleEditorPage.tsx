@@ -324,6 +324,10 @@ export function SubtitleEditorPage() {
   })
   const hasAnyDubbedSeg = Boolean(dubbingSummary?.has_any_dubbed_audio)
   const dubMixedAvailable = Boolean(dubbingSummary?.mixed_audio_available && hasAnyDubbedSeg)
+  const dubbedSubSegIds = useMemo(
+    () => new Set<string>(dubbingSummary?.dubbed_subtitle_segment_ids || []),
+    [dubbingSummary?.dubbed_subtitle_segment_ids]
+  )
   const dubSourceMode = dubbingSummary?.source_mode || 'vocal_removed_bg'
   const [dubDemoActive, setDubDemoActive] = useState(false)
   const [dubAudioBust, setDubAudioBust] = useState(0)
@@ -1012,7 +1016,7 @@ export function SubtitleEditorPage() {
       await api.deleteSegment(segId)
       await qc.invalidateQueries({ queryKey: ['subtitles', activeProjectId] })
       refetchHistory()
-      if (dubMixedAvailable) {
+      if (dubMixedAvailable && dubbedSubSegIds.has(segId)) {
         setDubRemixNeeded(true)
       }
     } catch (err) {
