@@ -1076,21 +1076,26 @@ def test_gemini_translation_sequential_model_fallback(isolated_app, monkeypatch:
         get_translation_fallback_chain,
     )
 
-    assert get_translation_fallback_chain("gemini-4-hydrogen") == [
-        "gemini-4-hydrogen",
+    assert get_translation_fallback_chain("gemini-4-helium") == [
+        "gemini-4-helium",
+        "gemini-3.5-flash",
+        "gemini-3.6-flash",
         "gemini-3.8-flash",
-        "gemma-4-31b-it",
-        "gemini-3.6-flash",
+        "gemini-4-hydrogen",
         "gemini-3.1-flash-lite",
+        "gemini-2.5-flash",
         "gemini-3.5-flash-lite",
+        "gemma-4-26b-a4b-it",
     ]
-    assert get_translation_fallback_chain("gemma-4-31b-it") == [
-        "gemma-4-31b-it",
-        "gemini-3.6-flash",
+    assert get_translation_fallback_chain("gemini-3.8-flash") == [
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
         "gemini-3.1-flash-lite",
+        "gemini-2.5-flash",
         "gemini-3.5-flash-lite",
+        "gemma-4-26b-a4b-it",
     ]
-    assert get_translation_fallback_chain("gemini-3.5-flash-lite") == ["gemini-3.5-flash-lite"]
+    assert get_translation_fallback_chain("gemma-4-26b-a4b-it") == ["gemma-4-26b-a4b-it"]
 
     called_models: list[str] = []
 
@@ -1099,7 +1104,7 @@ def test_gemini_translation_sequential_model_fallback(isolated_app, monkeypatch:
             called_models.append(model)
             if model == "gemini-3.8-flash":
                 raise RuntimeError("503 UNAVAILABLE overloaded")
-            if model == "gemma-4-31b-it":
+            if model == "gemini-4-hydrogen":
                 raise RuntimeError("404 NOT_FOUND")
             payload = json.loads(contents)
             items = [
@@ -1117,9 +1122,9 @@ def test_gemini_translation_sequential_model_fallback(isolated_app, monkeypatch:
         [TranslationSegmentRequest(segment_id="s1", segment_index=1, start_seconds=0.0, end_seconds=1.0, original_text="Hello")],
         TranslationContext(source_language="en", target_language="vi", translation_style="natural"),
     )
-    assert called_models == ["gemini-3.8-flash", "gemma-4-31b-it", "gemini-3.6-flash"]
-    assert res.model_used == "gemini-3.6-flash"
-    assert res.translations[0].translated_text == "[gemini-3.6-flash] Hello"
+    assert called_models == ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.1-flash-lite"]
+    assert res.model_used == "gemini-3.1-flash-lite"
+    assert res.translations[0].translated_text == "[gemini-3.1-flash-lite] Hello"
 
     # Auth errors must fail fast without cycling through fallback models
     called_models.clear()
@@ -1134,11 +1139,11 @@ def test_gemini_translation_sequential_model_fallback(isolated_app, monkeypatch:
         lambda api_key=None, api_version=None: SimpleNamespace(models=_AuthFailModels()),
     )
     with pytest.raises(Exception) as exc_info:
-        GeminiTranslationProvider(model="gemini-4-hydrogen", api_key="bad-key").translate_segments(
+        GeminiTranslationProvider(model="gemini-4-helium", api_key="bad-key").translate_segments(
             [TranslationSegmentRequest(segment_id="s1", segment_index=1, start_seconds=0.0, end_seconds=1.0, original_text="Hello")],
             TranslationContext(source_language="en", target_language="vi", translation_style="natural"),
         )
-    assert called_models == ["gemini-4-hydrogen"]
+    assert called_models == ["gemini-4-helium"]
     assert getattr(exc_info.value, "code", None) == "auth_error"
 
     # Quota/token exhaustion (429) must also stop immediately without cycling through fallback models
@@ -1154,11 +1159,11 @@ def test_gemini_translation_sequential_model_fallback(isolated_app, monkeypatch:
         lambda api_key=None, api_version=None: SimpleNamespace(models=_QuotaFailModels()),
     )
     with pytest.raises(Exception) as quota_exc:
-        GeminiTranslationProvider(model="gemini-4-hydrogen", api_key="test-key").translate_segments(
+        GeminiTranslationProvider(model="gemini-4-helium", api_key="test-key").translate_segments(
             [TranslationSegmentRequest(segment_id="s1", segment_index=1, start_seconds=0.0, end_seconds=1.0, original_text="Hello")],
             TranslationContext(source_language="en", target_language="vi", translation_style="natural"),
         )
-    assert called_models == ["gemini-4-hydrogen"]
+    assert called_models == ["gemini-4-helium"]
     assert getattr(quota_exc.value, "code", None) == "quota_exceeded"
 
     # Worker multi-batch retranslate remembers downgraded model for subsequent batches and logs downgrade
@@ -1220,12 +1225,12 @@ def test_gemini_translation_sequential_model_fallback(isolated_app, monkeypatch:
         options={"retranslate": True, "translation_model": "gemini-3.8-flash", "retranslate_scope": "all"},
         checkpoint={},
     )
-    assert batch_calls == ["gemini-3.8-flash", "gemma-4-31b-it", "gemma-4-31b-it"]
+    assert batch_calls == ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-4-hydrogen"]
     with session_scope() as db:
         segs = db.scalars(select(SubtitleSegment).where(SubtitleSegment.track_id == track_id).order_by(SubtitleSegment.segment_index)).all()
         assert len(segs) == 24 and all(s.translated_text.startswith("VI ") for s in segs)
         warn_logs = db.scalars(select(ProcessingLog).where(ProcessingLog.job_id == job_id, ProcessingLog.level == "WARNING")).all()
-        assert any("gemma-4-31b-it" in lg.message for lg in warn_logs)
+        assert any("gemini-4-hydrogen" in lg.message for lg in warn_logs)
 
 
 def test_single_voice_mode_and_expressive_prosody_safety(isolated_app, tmp_path: Path):

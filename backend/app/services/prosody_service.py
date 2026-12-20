@@ -548,7 +548,7 @@ def analyze_project_prosody(
             api_key = get_gemini_api_key()
             if api_key:
                 cfg = get_provider_config(db)
-                model_name = str(cfg.get("gemini_translation_model") or "gemini-4-hydrogen")
+                model_name = str(cfg.get("gemini_translation_model") or "gemini-4-helium")
                 auto_fallback = bool(cfg.get("gemini_auto_model_fallback", True))
                 prosody_map = _enrich_with_gemini_prosody(
                     api_key=api_key,

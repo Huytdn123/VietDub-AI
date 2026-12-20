@@ -137,7 +137,7 @@ def retranslate_project_subtitles(
         raise HTTPException(status_code=400, detail="Vui lòng chọn ít nhất một câu phụ đề để dịch lại.")
 
     prov_cfg = get_provider_config(db)
-    chosen_model = (payload.model or "").strip() or str(prov_cfg.get("gemini_translation_model") or "gemini-4-hydrogen")
+    chosen_model = (payload.model or "").strip() or str(prov_cfg.get("gemini_translation_model") or "gemini-4-helium")
     if payload.save_model_as_default and payload.model and payload.model.strip():
         update_provider_config(db, {"gemini_translation_model": chosen_model})
 

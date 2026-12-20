@@ -27,7 +27,7 @@ def get_translation_provider(
     model_override: Optional[str] = None,
 ) -> TranslationProvider:
     cfg = get_provider_config(db)
-    model_name = (model_override or "").strip() or str(cfg.get("gemini_translation_model") or "gemini-4-hydrogen")
+    model_name = (model_override or "").strip() or str(cfg.get("gemini_translation_model") or "gemini-4-helium")
     return GeminiTranslationProvider(
         model=model_name,
         api_key=api_key,
@@ -37,6 +37,6 @@ def get_translation_provider(
 def get_gemini_review_provider(db: Session, api_key: Optional[str] = None) -> QualityReviewProvider:
     cfg = get_provider_config(db)
     return GeminiQualityReviewProvider(
-        model=str(cfg.get("gemini_review_model") or "gemini-4-hydrogen"),
+        model=str(cfg.get("gemini_review_model") or "gemini-4-helium"),
         api_key=api_key,
     )

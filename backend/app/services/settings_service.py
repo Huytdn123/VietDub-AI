@@ -10,8 +10,8 @@ from app.models import ProviderSetting
 
 DEFAULT_PROVIDER_CONFIG: Dict[str, Any] = {
     "gemini_transcription_model": "gemini-3.5-transcribe",
-    "gemini_translation_model": "gemini-4-hydrogen",
-    "gemini_review_model": "gemini-4-hydrogen",
+    "gemini_translation_model": "gemini-4-helium",
+    "gemini_review_model": "gemini-4-helium",
     "default_provider_mode": "gemini_only",
 }
 

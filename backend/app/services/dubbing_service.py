@@ -388,7 +388,22 @@ def sync_subtitles_to_dubbing(db: Session, dp: DubbingProject) -> List[DubbingSe
                 or ds.style != eff_style
                 or ds.cache_key != ck
             )
-            if ds.translated_text != text and ds.prosody_json:
+            # Purely cosmetic text tweaks (first-letter capitalization or trailing comma)
+            # do not change spoken pronunciation; keep existing synced/cached audio valid.
+            cosmetic_text_only = (
+                ds.provider == eff_provider
+                and ds.model_id == eff_model_id
+                and ds.voice_id == eff_voice_id
+                and ds.style == eff_style
+                and (ds.translated_text or "").strip().rstrip(",，").lower()
+                == text.strip().rstrip(",，").lower()
+            )
+            if content_changed and cosmetic_text_only and (
+                (ds.synced_audio_path and Path(ds.synced_audio_path).is_file())
+                or (ds.audio_asset_path and Path(ds.audio_asset_path).is_file())
+            ):
+                content_changed = False
+            if ds.translated_text != text and ds.prosody_json and not cosmetic_text_only:
                 # Subtitle wording changed: clear stale prosody so it re-analyzes cleanly
                 ds.prosody_json = None
             ds.track_id = track.id
@@ -900,7 +915,7 @@ def ai_smart_map_speaker_voices(
         )
 
     provider_cfg = get_provider_config(db)
-    model_name = str(provider_cfg.get("gemini_translation_model") or "gemini-4-hydrogen")
+    model_name = str(provider_cfg.get("gemini_translation_model") or "gemini-4-helium")
     cache_payload = json.dumps(
         {
             "project_id": project_id,

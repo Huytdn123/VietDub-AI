@@ -34,7 +34,7 @@ export const RetranslateModal: React.FC<RetranslateModalProps> = ({
     enabled: open,
   })
 
-  const defaultTrModel: string = providersStatus?.gemini?.translation_model || 'gemini-4-hydrogen'
+  const defaultTrModel: string = providersStatus?.gemini?.translation_model || 'gemini-4-helium'
   const curatedModels: Array<{ id: string; label: string; roles: string[]; notes?: string }> =
     providersStatus?.gemini?.curated_models || []
 

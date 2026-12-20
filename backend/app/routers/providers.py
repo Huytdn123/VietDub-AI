@@ -74,7 +74,7 @@ def save_provider_settings(payload: ProviderSettingsUpdate, db: Session = Depend
 @router.post("/providers/gemini/test")
 def test_gemini(payload: GeminiTestRequest = GeminiTestRequest(), db: Session = Depends(get_db)):
     cfg = get_provider_config(db)
-    target_model = payload.model or cfg.get("gemini_translation_model") or "gemini-4-hydrogen"
+    target_model = payload.model or cfg.get("gemini_translation_model") or "gemini-4-helium"
     res = test_gemini_connection(api_key=payload.api_key, model=target_model)
     return {
         "ok": res.ok,

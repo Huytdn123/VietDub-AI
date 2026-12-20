@@ -384,6 +384,8 @@ export function SubtitleEditorPage() {
   const [styleSaveStatus, setStyleSaveStatus] = useState<'saved' | 'saving' | 'error'>('saved')
   const [errorNotice, setErrorNotice] = useState<string | null>(null)
   const [successNotice, setSuccessNotice] = useState<string | null>(null)
+  const [dubRemixNeeded, setDubRemixNeeded] = useState(false)
+  const [dubRemixPending, setDubRemixPending] = useState(false)
 
   // Video & Timeline & Style state
   const videoRef = useRef<HTMLVideoElement | null>(null)
@@ -1010,8 +1012,27 @@ export function SubtitleEditorPage() {
       await api.deleteSegment(segId)
       await qc.invalidateQueries({ queryKey: ['subtitles', activeProjectId] })
       refetchHistory()
+      if (dubMixedAvailable) {
+        setDubRemixNeeded(true)
+      }
     } catch (err) {
       setErrorNotice((err as Error).message)
+    }
+  }
+
+  const handleRemixDubbing = async () => {
+    if (!activeProjectId || dubRemixPending) return
+    setDubRemixPending(true)
+    setErrorNotice(null)
+    try {
+      await api.mixProjectDubbing(activeProjectId)
+      setDubRemixNeeded(false)
+      setSuccessNotice('Đã bắt đầu trộn lại bản lồng tiếng theo phụ đề mới (không cần tạo lại TTS).')
+      qc.invalidateQueries({ queryKey: ['dubbing-summary', activeProjectId] })
+    } catch (err) {
+      setErrorNotice((err as Error).message)
+    } finally {
+      setDubRemixPending(false)
     }
   }
 
@@ -1335,6 +1356,24 @@ export function SubtitleEditorPage() {
         <div className="flex items-center justify-between border-b border-emerald-500/30 bg-emerald-500/10 px-5 py-1.5 text-xs text-emerald-200">
           <span>{successNotice}</span>
           <button type="button" onClick={() => setSuccessNotice(null)} className="underline">Đóng</button>
+        </div>
+      )}
+      {dubRemixNeeded && dubMixedAvailable && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-5 py-2 text-xs text-amber-200">
+          <span>Bạn vừa xóa câu phụ đề — bản lồng tiếng hiện tại vẫn còn giọng của câu đã xóa.</span>
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={dubRemixPending}
+              onClick={handleRemixDubbing}
+            >
+              {dubRemixPending ? 'Đang gửi...' : 'Trộn lại ngay'}
+            </Button>
+            <button type="button" onClick={() => setDubRemixNeeded(false)} className="underline text-amber-300">
+              Để sau
+            </button>
+          </div>
         </div>
       )}
 

@@ -13,7 +13,7 @@ export function ProvidersPage() {
 
   const [apiKeyInput, setApiKeyInput] = useState('')
   const [txModel, setTxModel] = useState('gemini-3.5-transcribe')
-  const [trModel, setTrModel] = useState('gemini-4-hydrogen')
+  const [trModel, setTrModel] = useState('gemini-4-helium')
 
   const [liveGeminiModels, setLiveGeminiModels] = useState<Array<{ id: string; display_name: string }>>([])
 
@@ -23,7 +23,7 @@ export function ProvidersPage() {
   useEffect(() => {
     if (!status) return
     setTxModel(status.gemini?.transcription_model || 'gemini-3.5-transcribe')
-    setTrModel(status.gemini?.translation_model || 'gemini-4-hydrogen')
+    setTrModel(status.gemini?.translation_model || 'gemini-4-helium')
   }, [status])
 
   const saveMut = useMutation({
@@ -179,11 +179,16 @@ export function ProvidersPage() {
                   </Select>
                 </div>
                 <div>
-                  <Label>Model Dịch thuật trực tiếp (Translation — ưu tiên gemini-4-hydrogen)</Label>
+                  <Label>Model Dịch thuật trực tiếp (Translation — ưu tiên gemini-4-helium)</Label>
                   <Select value={trModel} onChange={(e) => setTrModel(e.target.value)}>
-                    {trModelIds.map((id) => (
-                      <option key={`tr-${id}`} value={id}>{id}</option>
-                    ))}
+                    {trModelIds.map((id) => {
+                      const info = curatedModels.find((m) => m.id === id)
+                      return (
+                        <option key={`tr-${id}`} value={id}>
+                          {info ? info.label : id}
+                        </option>
+                      )
+                    })}
                   </Select>
                   <p className="mt-1 text-[11px] text-slate-400">
                     Nếu model đang chọn quá tải hoặc lỗi model (503/timeout/404), hệ thống tự động hạ lần lượt xuống các model bên dưới theo đúng thứ tự danh sách; nếu hết token/quota (429) sẽ dừng ngay để báo lỗi.
@@ -192,12 +197,22 @@ export function ProvidersPage() {
               </div>
 
               <div className="space-y-1.5 rounded-lg border border-[#232734] bg-[#0E1016] p-3 text-xs text-slate-400">
-                <div className="font-medium text-slate-300">Gợi ý chọn model theo tài liệu Gemini Developer API:</div>
-                {curatedModels.map((m) => (
-                  <div key={m.id}>
-                    <code className="text-[#7BA0FF]">{m.id}</code>: {m.notes}
-                  </div>
-                ))}
+                <div className="font-medium text-slate-300">Thứ tự ưu tiên & dự phòng dịch thuật:</div>
+                {curatedModels.map((m) => {
+                  const trRank = curatedModels
+                    .filter((item) => item.roles.includes('translation'))
+                    .findIndex((item) => item.id === m.id)
+                  return (
+                    <div key={m.id}>
+                      {trRank >= 0 && (
+                        <span className="mr-1.5 inline-flex h-4 w-4 items-center justify-center rounded bg-[#315EFB]/20 text-[10px] font-semibold text-[#7BA0FF]">
+                          {trRank + 1}
+                        </span>
+                      )}
+                      <code className="text-[#7BA0FF]">{m.id}</code>: {m.notes}
+                    </div>
+                  )
+                })}
               </div>
             </CardContent>
           </Card>

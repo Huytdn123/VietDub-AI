@@ -35,45 +35,63 @@ logger = logging.getLogger(__name__)
 CURATED_GEMINI_MODELS = [
     {
         "id": "gemini-3.5-transcribe",
-        "label": "Gemini 3.5 Transcribe (Chuyên dụng Speech-to-Text, Word Timestamps & Speaker Diarization)",
+        "label": "Gemini 3.5 Transcribe (Speech-to-Text)",
         "roles": ["transcription"],
-        "notes": "Chuyên nhận diện giọng nói (Interactions API chế độ verbatim), hỗ trợ audio tối đa 30 phút/chunk.",
+        "notes": "Chuyên nhận diện giọng nói, timestamps và phân tách người nói.",
     },
     {
-        "id": "gemini-4-hydrogen",
-        "label": "Gemini 4 Hydrogen (Khuyên dùng — Dịch mượt nhất, cân bằng tốc độ & chất lượng)",
+        "id": "gemini-4-helium",
+        "label": "Gemini 4 Helium (Mặc định)",
         "roles": ["transcription", "translation"],
-        "notes": "Khuyên dùng để dịch chính: văn phong tự nhiên, giữ ngắt dòng & độ dài chuẩn, tốc độ nhanh (~38s/bài).",
+        "notes": "Khuyên dùng: dịch mượt, giữ dấu câu và định dạng sạch.",
     },
     {
-        "id": "gemini-3.8-flash",
-        "label": "Gemini 3.8 Flash (Dịch ổn định, dự phòng chất lượng cao)",
+        "id": "gemini-3.5-flash",
+        "label": "Gemini 3.5 Flash",
         "roles": ["transcription", "translation"],
-        "notes": "Hỗ trợ multimodal và structured JSON, dịch mượt nhưng thời gian phản hồi chậm hơn Hydrogen.",
-    },
-    {
-        "id": "gemma-4-31b-it",
-        "label": "Gemma 4 31B IT (Model mở 31B — Dịch sạch, giữ định dạng tốt)",
-        "roles": ["translation"],
-        "notes": "Chỉ dùng cho dịch văn bản (dự phòng khi Gemini quá tải): giữ ngắt dòng & độ dài chuẩn, câu chữ hơi sát nghĩa gốc.",
+        "notes": "Hiểu ngữ cảnh và xưng hô tốt, giữ dấu câu chuẩn.",
     },
     {
         "id": "gemini-3.6-flash",
-        "label": "Gemini 3.6 Flash (Nhanh, cân bằng chi phí)",
+        "label": "Gemini 3.6 Flash",
         "roles": ["transcription", "translation"],
-        "notes": "Hỗ trợ multimodal, tốc độ nhanh (~33s/bài) nhưng độ nhất quán điệp khúc/chính tả kém hơn Hydrogen.",
+        "notes": "Cân bằng tốc độ và độ tự nhiên của lời thoại.",
+    },
+    {
+        "id": "gemini-3.8-flash",
+        "label": "Gemini 3.8 Flash",
+        "roles": ["transcription", "translation"],
+        "notes": "Văn phong thoại tự nhiên, phản hồi chậm hơn.",
+    },
+    {
+        "id": "gemini-4-hydrogen",
+        "label": "Gemini 4 Hydrogen",
+        "roles": ["transcription", "translation"],
+        "notes": "Chất lượng cao, đôi khi quá tải giờ cao điểm.",
     },
     {
         "id": "gemini-3.1-flash-lite",
-        "label": "Gemini 3.1 Flash-Lite (Siêu nhanh, ổn định hơn 3.5 Flash-Lite)",
+        "label": "Gemini 3.1 Flash-Lite",
         "roles": ["transcription", "translation"],
-        "notes": "Tốc độ nhanh nhất (~7.6s/bài), ổn định cho phụ đề dài khi cần chạy gấp.",
+        "notes": "Nhanh, giữ xưng hô và định dạng ổn định.",
+    },
+    {
+        "id": "gemini-2.5-flash",
+        "label": "Gemini 2.5 Flash",
+        "roles": ["transcription", "translation"],
+        "notes": "Rất nhanh, phù hợp làm dự phòng tốc độ cao.",
     },
     {
         "id": "gemini-3.5-flash-lite",
-        "label": "Gemini 3.5 Flash-Lite (Siêu nhanh, tiết kiệm chi phí)",
+        "label": "Gemini 3.5 Flash-Lite",
         "roles": ["transcription", "translation"],
-        "notes": "Tốc độ rất nhanh (~11s/bài), tiết kiệm chi phí cho phụ đề dài nhưng dễ lỗi chính tả/vượt 42 ký tự.",
+        "notes": "Rất nhanh, tiết kiệm cho phụ đề dài.",
+    },
+    {
+        "id": "gemma-4-26b-a4b-it",
+        "label": "Gemma 4 26B A4B IT",
+        "roles": ["translation"],
+        "notes": "Model mở, dự phòng cuối khi Gemini lỗi.",
     },
 ]
 
@@ -86,7 +104,7 @@ TRANSLATION_MODEL_FALLBACK_ORDER: List[str] = [
 
 def get_translation_fallback_chain(primary_model: str) -> List[str]:
     """Return sequential model fallback chain starting from selected model downward."""
-    chosen = (primary_model or "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+    chosen = (primary_model or "gemini-4-helium").strip() or "gemini-4-helium"
     if chosen in TRANSLATION_MODEL_FALLBACK_ORDER:
         idx = TRANSLATION_MODEL_FALLBACK_ORDER.index(chosen)
         return list(TRANSLATION_MODEL_FALLBACK_ORDER[idx:])
@@ -96,6 +114,52 @@ def get_translation_fallback_chain(primary_model: str) -> List[str]:
 _NON_FALLBACK_ERROR_CODES = {"missing_api_key", "sdk_missing", "auth_error", "quota_exceeded"}
 
 
+def capitalize_sentence_start(text: str) -> str:
+    """Capitalize the first letter of a translated subtitle cue (and dialogue lines after '- ')
+    and strip trailing commas (',' / '，') at the end of a cue while preserving mid-sentence commas.
+    """
+    if not text:
+        return text
+    lines = text.split("\n")
+    out_lines: List[str] = []
+    for idx, line in enumerate(lines):
+        if idx == 0:
+            chars = list(line)
+            start_pos = 0
+            stripped_l = line.lstrip()
+            if stripped_l.startswith("["):
+                close_idx = line.find("]")
+                if close_idx != -1:
+                    start_pos = close_idx + 1
+            for i in range(start_pos, len(chars)):
+                ch = chars[i]
+                if ch.isalpha():
+                    if ch.islower():
+                        chars[i] = ch.upper()
+                    break
+            out_lines.append("".join(chars))
+        else:
+            stripped = line.lstrip()
+            if stripped and stripped[0] in ("-", "–", "—"):
+                chars = list(line)
+                after_dash = False
+                for i, ch in enumerate(chars):
+                    if not after_dash and ch in ("-", "–", "—"):
+                        after_dash = True
+                        continue
+                    if after_dash and ch.isalpha():
+                        if ch.islower():
+                            chars[i] = ch.upper()
+                        break
+                out_lines.append("".join(chars))
+            else:
+                out_lines.append(line)
+    # Remove trailing commas at the very end of the subtitle cue (keep commas inside the sentence)
+    if out_lines:
+        out_lines[-1] = re.sub(r"[,，]+\s*$", "", out_lines[-1]).rstrip()
+    return "\n".join(out_lines)
+
+
 def _run_with_model_fallback(
     primary_model: str,
     call_for_model: Callable[[str], T],
@@ -103,7 +167,7 @@ def _run_with_model_fallback(
     auto_fallback: bool = True,
 ) -> tuple[T, str]:
     """Run Gemini operation and step down sequentially to fallback models on per-model errors."""
-    chosen = (primary_model or "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+    chosen = (primary_model or "gemini-4-helium").strip() or "gemini-4-helium"
     chain = get_translation_fallback_chain(chosen) if auto_fallback else [chosen]
     last_err: Optional[ProviderError] = None
     for idx, candidate_model in enumerate(chain):
@@ -406,10 +470,10 @@ def list_available_gemini_models(api_key: Optional[str] = None) -> List[Dict[str
         raise _classify_gemini_exception(exc) from exc
 
 
-def test_gemini_connection(api_key: Optional[str] = None, model: str = "gemini-4-hydrogen") -> ProviderTestResult:
+def test_gemini_connection(api_key: Optional[str] = None, model: str = "gemini-4-helium") -> ProviderTestResult:
     try:
         client = _build_client(api_key=api_key)
-        target_model = (model or "gemini-4-hydrogen").strip()
+        target_model = (model or "gemini-4-helium").strip()
 
         def _call():
             if target_model == "gemini-3.5-transcribe":
@@ -639,11 +703,11 @@ class GeminiTranslationProvider(TranslationProvider):
 
     def __init__(
         self,
-        model: str = "gemini-4-hydrogen",
+        model: str = "gemini-4-helium",
         api_key: Optional[str] = None,
         auto_fallback: bool = True,
     ) -> None:
-        self.model = (model or "gemini-4-hydrogen").strip()
+        self.model = (model or "gemini-4-helium").strip()
         self.api_key = api_key
         self.auto_fallback = auto_fallback
 
@@ -696,7 +760,8 @@ class GeminiTranslationProvider(TranslationProvider):
             "5. Giữ đúng ý nghĩa, thái độ, cảm xúc và mối quan hệ xưng hô nhất quán giữa các nhân vật theo `characters` và `glossary`.\n"
             "6. Nếu câu gốc ngắn gọn, bản dịch cũng phải ngắn gọn, súc tích để dễ đọc trên video.\n"
             "7. Không tự ý gộp, tách câu hoặc thay đổi timestamp; giữ nguyên chính xác từng `segment_id` và trả về đúng đủ số lượng segment.\n"
-            "8. Translate the text while preserving the exact original line structure. Treat each newline as a mandatory structural boundary. Return the same number of lines in the same order. Do not merge, split, add, or remove lines. Translate content only, without reformatting the author's subtitle layout."
+            "8. Translate the text while preserving the exact original line structure. Treat each newline as a mandatory structural boundary. Return the same number of lines in the same order. Do not merge, split, add, or remove lines. Translate content only, without reformatting the author's subtitle layout.\n"
+            "9. Luôn viết hoa chữ cái đầu tiên của mỗi `translated_text` và KHÔNG đặt dấu phẩy (,) ở cuối câu phụ đề (dấu phẩy giữa câu vẫn giữ bình thường)."
         )
 
         def _call_model(candidate_model: str):
@@ -726,7 +791,7 @@ class GeminiTranslationProvider(TranslationProvider):
             _call_model,
             auto_fallback=self.auto_fallback,
         )
-        by_id = {item.segment_id: item.translated_text.strip() for item in parsed.translations}
+        by_id = {item.segment_id: capitalize_sentence_start(item.translated_text.strip()) for item in parsed.translations}
         outputs = [
             TranslatedSegmentOutput(
                 segment_id=s.segment_id,
@@ -741,8 +806,8 @@ class GeminiTranslationProvider(TranslationProvider):
 class GeminiQualityReviewProvider(QualityReviewProvider):
     name = "gemini"
 
-    def __init__(self, model: str = "gemini-4-hydrogen", api_key: Optional[str] = None) -> None:
-        self.model = (model or "gemini-4-hydrogen").strip()
+    def __init__(self, model: str = "gemini-4-helium", api_key: Optional[str] = None) -> None:
+        self.model = (model or "gemini-4-helium").strip()
         self.api_key = api_key
 
     def review_translations(
@@ -840,7 +905,7 @@ def gemini_shorten_subtitle(
     max_chars_per_line: int,
     max_lines: int,
     api_key: Optional[str] = None,
-    model: str = "gemini-4-hydrogen",
+    model: str = "gemini-4-helium",
 ) -> tuple[str, str]:
     from google.genai import types
 

@@ -171,7 +171,7 @@ def scan_smart_length(
     ai_fn = None
     if payload.use_ai_shorten and get_gemini_api_key():
         prov_cfg = get_provider_config(db)
-        model_id = str(prov_cfg.get("gemini_translation_model") or "gemini-4-hydrogen")
+        model_id = str(prov_cfg.get("gemini_translation_model") or "gemini-4-helium")
         ai_fn = lambda orig, trans, max_tot, max_line_c, max_ln: gemini_shorten_subtitle(
             orig,
             trans,
