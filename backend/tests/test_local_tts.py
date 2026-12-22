@@ -461,7 +461,10 @@ def test_e2e_local_tts_multispeaker_mix_mp4_export_without_gemini(
     assert unload_r.json()["loaded_engine"] is None
 
     # Export dubbed MP4 with -c:v copy and verify real MP4 stream
-    exp_r = client.post(f"/api/projects/{proj_id}/dubbing/export", json={"format": "mp4", "keep_original_audio_track": True})
+    exp_r = client.post(
+        f"/api/projects/{proj_id}/dubbing/export",
+        json={"mode": "multi_speaker", "format": "mp4", "keep_original_audio_track": True},
+    )
     assert exp_r.status_code == 200, exp_r.text
     exp_data = exp_r.json()
     assert exp_data["video_stream_copied"] is True
@@ -470,7 +473,10 @@ def test_e2e_local_tts_multispeaker_mix_mp4_export_without_gemini(
     assert len(exp_data["audio_tracks"]) == 2
 
     # Export dubbed WAV audio
-    wav_r = client.post(f"/api/projects/{proj_id}/dubbing/export", json={"format": "wav"})
+    wav_r = client.post(
+        f"/api/projects/{proj_id}/dubbing/export",
+        json={"mode": "multi_speaker", "format": "wav"},
+    )
     assert wav_r.status_code == 200 and Path(wav_r.json()["output_path"]).is_file()
 
     # Mix-only job when dubbed segments exist finishes with sync status message
@@ -614,6 +620,7 @@ def test_auto_assign_voices_and_combined_dub_plus_subtitle_export(isolated_app, 
         dp_mixed = proj_paths["exports"] / "mixed_preview.wav"
         shutil.copyfile(str(mixed_wav), str(dp_mixed))
         dp.mixed_audio_path = str(dp_mixed)
+        dp.mixed_single_audio_path = str(dp_mixed)
         db.flush()
 
     # 1. Auto-assign voices -> distinct voices respecting female/male cues

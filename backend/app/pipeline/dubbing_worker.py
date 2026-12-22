@@ -25,8 +25,15 @@ from app.models import (
     DubbingJob,
     DubbingProject,
     DubbingSegment,
+    DubbingSegmentState,
     DubbingSpeaker,
     MediaFile,
+)
+from app.services.dubbing_mode_service import (
+    ensure_mode_segment_states,
+    normalize_mode,
+    resolve_mode_paths,
+    set_mode_mixed_path,
 )
 from app.pipeline.events import job_event_bus
 from app.providers.tts import get_tts_provider
@@ -81,6 +88,12 @@ class DubbingJobManager:
             for seg in stuck_segs:
                 has_raw = bool(seg.audio_asset_path and Path(seg.audio_asset_path).is_file())
                 seg.generation_status = "CACHED" if has_raw else "PENDING"
+            stuck_states = db.scalars(
+                select(DubbingSegmentState).where(DubbingSegmentState.generation_status == "PROCESSING")
+            ).all()
+            for st in stuck_states:
+                has_raw = bool(st.audio_asset_path and Path(st.audio_asset_path).is_file())
+                st.generation_status = "CACHED" if has_raw else "PENDING"
 
     def _get_cancel_event(self, job_id: str) -> threading.Event:
         with self._lock:
@@ -164,8 +177,38 @@ class DubbingJobManager:
             log.warning("DubbingJobManager executor shutdown warning: %s", exc)
         return drained
 
+    def _reset_processing_states(self, dp_id: str, job_mode: str) -> None:
+        """Revert any PROCESSING segment states back to PENDING so nothing stays stuck."""
+        with session_scope() as db:
+            rows = list(
+                db.scalars(
+                    select(DubbingSegmentState).where(
+                        DubbingSegmentState.dubbing_project_id == dp_id,
+                        DubbingSegmentState.mode == job_mode,
+                        DubbingSegmentState.generation_status == "PROCESSING",
+                    )
+                ).all()
+            )
+            sub_ids = [r.subtitle_segment_id for r in rows]
+            for r in rows:
+                r.generation_status = "PENDING"
+            if job_mode == "single_voice" and sub_ids:
+                legacy_rows = list(
+                    db.scalars(
+                        select(DubbingSegment).where(
+                            DubbingSegment.dubbing_project_id == dp_id,
+                            DubbingSegment.subtitle_segment_id.in_(sub_ids),
+                            DubbingSegment.generation_status == "PROCESSING",
+                        )
+                    ).all()
+                )
+                for lr in legacy_rows:
+                    lr.generation_status = "PENDING"
+
     def pause_job(self, dubbing_job_id: str) -> Optional[Dict[str, Any]]:
         self._get_pause_event(dubbing_job_id).set()
+        dp_id = None
+        job_mode = "single_voice"
         with session_scope() as db:
             dj = db.get(DubbingJob, dubbing_job_id)
             if not dj:
@@ -173,7 +216,15 @@ class DubbingJobManager:
             if dj.state in {"PENDING", "RUNNING", "PROCESSING"}:
                 dj.state = "PAUSED"
                 dj.current_step_message = "Đã tạm dừng tạo giọng đọc (các câu xong vẫn được giữ nguyên)."
+                dp_id = dj.dubbing_project_id
+                try:
+                    opts = json.loads(dj.options_json or "{}")
+                    job_mode = normalize_mode(opts.get("mode"), "single_voice")
+                except Exception:
+                    job_mode = "single_voice"
             payload = serialize_dubbing_job(dj)
+        if dp_id:
+            self._reset_processing_states(dp_id, job_mode)
         self._emit(dubbing_job_id, "dubbing_progress", payload)
         return payload
 
@@ -195,6 +246,8 @@ class DubbingJobManager:
     def cancel_job(self, dubbing_job_id: str) -> Optional[Dict[str, Any]]:
         self._get_cancel_event(dubbing_job_id).set()
         local_tts_manager.cancel_current()
+        dp_id = None
+        job_mode = "single_voice"
         with session_scope() as db:
             dj = db.get(DubbingJob, dubbing_job_id)
             if not dj:
@@ -203,7 +256,15 @@ class DubbingJobManager:
                 dj.state = "CANCELLED"
                 dj.current_step_message = "Đã hủy tác vụ lồng tiếng (audio đã xong vẫn được giữ trong cache)."
                 dj.finished_at = datetime.now(timezone.utc)
+                dp_id = dj.dubbing_project_id
+                try:
+                    opts = json.loads(dj.options_json or "{}")
+                    job_mode = normalize_mode(opts.get("mode"), "single_voice")
+                except Exception:
+                    job_mode = "single_voice"
             payload = serialize_dubbing_job(dj)
+        if dp_id:
+            self._reset_processing_states(dp_id, job_mode)
         self._emit(dubbing_job_id, "dubbing_progress", payload)
         return payload
 
@@ -275,6 +336,20 @@ class DubbingJobManager:
             self._run(dubbing_job_id)
         except Exception as exc:
             err = redact_secrets(str(exc))
+            with session_scope() as db:
+                dj = db.get(DubbingJob, dubbing_job_id)
+                if dj:
+                    try:
+                        opts = json.loads(dj.options_json or "{}")
+                        jm = normalize_mode(opts.get("mode"), "single_voice")
+                    except Exception:
+                        jm = "single_voice"
+                    dp_id_err = dj.dubbing_project_id
+                else:
+                    dp_id_err = None
+                    jm = "single_voice"
+            if dp_id_err:
+                self._reset_processing_states(dp_id_err, jm)
             self._update_job(
                 dubbing_job_id,
                 state="FAILED",
@@ -309,6 +384,7 @@ class DubbingJobManager:
             project_id = dp.project_id
             dp_id = dp.id
             job_type = dj.job_type
+            job_mode = normalize_mode(options.get("mode"), dp.mode)
             sync_subtitles_to_dubbing(db, dp)
             app_cfg = get_app_config(db)
 
@@ -325,12 +401,34 @@ class DubbingJobManager:
 
         if job_type == "sync":
             with session_scope() as db:
-                all_segs = list(
-                    db.scalars(select(DubbingSegment).where(DubbingSegment.dubbing_project_id == dp_id)).all()
+                dp_sync = db.get(DubbingProject, dp_id)
+                if dp_sync:
+                    mix_cfg_sync = dict(DEFAULT_MIX_SETTINGS)
+                    try:
+                        mix_cfg_sync.update(json.loads(dp_sync.mix_settings_json or "{}"))
+                    except Exception:
+                        pass
+                    ensure_mode_segment_states(
+                        db,
+                        dp_sync,
+                        job_mode,
+                        compute_cache_key_fn=compute_tts_cache_key,
+                        voice_latent_sig_fn=_voice_latent_signature,
+                        parse_prosody_fn=parse_segment_prosody,
+                        prosody_sig_fn=prosody_cache_signature,
+                        expressive_enabled=bool(mix_cfg_sync.get("expressive_mode", True)),
+                    )
+                mode_states = list(
+                    db.scalars(
+                        select(DubbingSegmentState).where(
+                            DubbingSegmentState.dubbing_project_id == dp_id,
+                            DubbingSegmentState.mode == job_mode,
+                        )
+                    ).all()
                 )
                 ready_count = sum(
                     1
-                    for s in all_segs
+                    for s in mode_states
                     if s.generation_status in {"SYNCED", "COMPLETED", "CACHED"}
                     and (
                         (s.synced_audio_path and Path(s.synced_audio_path).is_file())
@@ -343,8 +441,8 @@ class DubbingJobManager:
                     state="FAILED",
                     completed=0,
                     total=0,
-                    error="Chưa có câu lồng tiếng nào được tạo để hòa âm.",
-                    message="Chưa có câu lồng tiếng nào — vui lòng chạy Bước 2 tạo giọng đọc trước.",
+                    error=f"Chưa có câu lồng tiếng nào ở chế độ {'1 giọng' if job_mode == 'single_voice' else 'Đa giọng'} để hòa âm.",
+                    message="Chưa có câu lồng tiếng nào ở chế độ đang chọn — vui lòng bấm tạo giọng đọc trước.",
                     finished=True,
                 )
                 return
@@ -352,6 +450,7 @@ class DubbingJobManager:
                 dubbing_job_id,
                 dp_id,
                 project_id,
+                mode=job_mode,
                 completed=ready_count,
                 total=ready_count,
                 is_mix_only=True,
@@ -363,6 +462,24 @@ class DubbingJobManager:
         target_speaker_key = options.get("speaker_key")
 
         with session_scope() as db:
+            dp_prep = db.get(DubbingProject, dp_id)
+            if not dp_prep:
+                return
+            mix_cfg_prep = dict(DEFAULT_MIX_SETTINGS)
+            try:
+                mix_cfg_prep.update(json.loads(dp_prep.mix_settings_json or "{}"))
+            except Exception:
+                pass
+            state_map = ensure_mode_segment_states(
+                db,
+                dp_prep,
+                job_mode,
+                compute_cache_key_fn=compute_tts_cache_key,
+                voice_latent_sig_fn=_voice_latent_signature,
+                parse_prosody_fn=parse_segment_prosody,
+                prosody_sig_fn=prosody_cache_signature,
+                expressive_enabled=bool(mix_cfg_prep.get("expressive_mode", True)),
+            )
             all_segs = list(
                 db.scalars(
                     select(DubbingSegment)
@@ -372,10 +489,12 @@ class DubbingJobManager:
             )
             todo_ids: List[str] = []
             for s in all_segs:
+                st = state_map.get(s.subtitle_segment_id)
                 if not (s.translated_text or "").strip():
-                    s.generation_status = "SKIPPED"
+                    if st:
+                        st.generation_status = "SKIPPED"
                     continue
-                if not target_seg_ids and s.generation_status == "SKIPPED":
+                if not target_seg_ids and st and st.generation_status == "SKIPPED":
                     continue
                 if target_seg_ids and s.id not in target_seg_ids:
                     continue
@@ -383,10 +502,30 @@ class DubbingJobManager:
                     spk_key = (s.speaker_id or "").strip() or "default_speaker"
                     if spk_key != target_speaker_key:
                         continue
-                if not force_regen and s.generation_status == "SYNCED" and s.synced_audio_path and Path(s.synced_audio_path).is_file():
+                if (
+                    not force_regen
+                    and st is not None
+                    and st.generation_status == "SYNCED"
+                    and st.synced_audio_path
+                    and Path(st.synced_audio_path).is_file()
+                ):
                     continue
                 todo_ids.append(s.id)
 
+            # Immediately mark queued segments so UI reflects PENDING/PROCESSING before UVR/prosody
+            init_seg_status = "PROCESSING" if len(todo_ids) == 1 else "PENDING"
+            for s in all_segs:
+                if s.id not in todo_ids:
+                    continue
+                st = state_map.get(s.subtitle_segment_id)
+                if st:
+                    st.generation_status = init_seg_status
+                    st.error_message = None
+                if job_mode == "single_voice":
+                    s.generation_status = init_seg_status
+                    s.error_message = None
+
+        mode_label = "1 giọng" if job_mode == "single_voice" else "Đa giọng"
         total_items = len(todo_ids)
         self._update_job(
             dubbing_job_id,
@@ -395,17 +534,22 @@ class DubbingJobManager:
             completed=0,
             failed=0,
             progress=2.0,
-            message=f"Chuẩn bị tạo giọng Local TTS ({total_items} câu)...",
+            message=f"Chuẩn bị tạo giọng Local TTS [{mode_label}] ({total_items} câu)...",
         )
 
         if total_items == 0:
             with session_scope() as db:
-                all_segs = list(
-                    db.scalars(select(DubbingSegment).where(DubbingSegment.dubbing_project_id == dp_id)).all()
+                mode_states = list(
+                    db.scalars(
+                        select(DubbingSegmentState).where(
+                            DubbingSegmentState.dubbing_project_id == dp_id,
+                            DubbingSegmentState.mode == job_mode,
+                        )
+                    ).all()
                 )
                 ready_count = sum(
                     1
-                    for s in all_segs
+                    for s in mode_states
                     if s.generation_status in {"SYNCED", "COMPLETED", "CACHED"}
                     and (
                         (s.synced_audio_path and Path(s.synced_audio_path).is_file())
@@ -423,10 +567,10 @@ class DubbingJobManager:
                     finished=True,
                 )
                 return
-            self._run_mix_stage(dubbing_job_id, dp_id, project_id, completed=ready_count, total=ready_count)
+            self._run_mix_stage(dubbing_job_id, dp_id, project_id, mode=job_mode, completed=ready_count, total=ready_count)
             return
 
-        proj_paths = resolve_project_dubbing_paths(project_id)
+        proj_paths = resolve_mode_paths(project_id, job_mode)
         settings = get_settings()
 
         # Stage 1: Separate vocals vs instrumental/SFX cleanly via cached UVR ONNX (if source_mode != tts_only)
@@ -490,13 +634,16 @@ class DubbingJobManager:
                         dp.separation_quality_note = f"Dùng lọc giọng FFmpeg dự phòng (UVR bỏ qua: {redact_secrets(str(uvr_exc))[:140]})"
 
         # Stage 2: Expressive Prosody & Emotion matching original vocal performance
+        # On single-segment retry, keep existing prosody so retry starts synthesizing immediately
+        is_single_retry = bool(target_seg_ids and len(todo_ids) == 1)
         if expressive_on:
-            self._update_job(
-                dubbing_job_id,
-                progress=4.5,
-                message="Đang phân tích ngữ điệu, cảm xúc & nhịp ngắt câu từ âm thanh gốc...",
-            )
-            if has_src_audio and not extracted_src_wav.is_file() and existing_voc is None and src_video is not None:
+            if not is_single_retry:
+                self._update_job(
+                    dubbing_job_id,
+                    progress=4.5,
+                    message="Đang phân tích ngữ điệu, cảm xúc & nhịp ngắt câu từ âm thanh gốc...",
+                )
+            if has_src_audio and not extracted_src_wav.is_file() and existing_voc is None and src_video is not None and not is_single_retry:
                 try:
                     extract_audio_for_separation(
                         src_video,
@@ -516,7 +663,7 @@ class DubbingJobManager:
                     if not seg or not dp:
                         continue
                     cur_p = parse_segment_prosody(seg.prosody_json, seg.translated_text) if seg.prosody_json else None
-                    if seg.prosody_json and not force_regen:
+                    if seg.prosody_json and (not force_regen or is_single_retry):
                         continue
                     if cur_p and cur_p.get("custom_spoken"):
                         continue
@@ -543,23 +690,40 @@ class DubbingJobManager:
                             continue
                         pdata = analyzed[seg.id]
                         seg.prosody_json = json.dumps(pdata, ensure_ascii=False)
+                        st_row = db.scalar(
+                            select(DubbingSegmentState).where(
+                                DubbingSegmentState.dubbing_project_id == dp_id,
+                                DubbingSegmentState.subtitle_segment_id == seg.subtitle_segment_id,
+                                DubbingSegmentState.mode == job_mode,
+                            )
+                        )
+                        target_voice = st_row.voice_id if st_row else seg.voice_id
+                        target_prov = st_row.provider if st_row else seg.provider
+                        target_mod = st_row.model_id if st_row else seg.model_id
+                        target_style = st_row.style if st_row else seg.style
+                        target_rate = st_row.playback_rate if st_row else seg.playback_rate
                         p_sig = prosody_cache_signature(pdata, expressive_enabled=True)
                         ck = compute_tts_cache_key(
                             text=seg.translated_text,
-                            provider_id=seg.provider,
-                            model_id=seg.model_id,
-                            voice_id=seg.voice_id,
+                            provider_id=target_prov,
+                            model_id=target_mod,
+                            voice_id=target_voice,
                             language=dp.language_code,
-                            style=str(pdata.get("style") or seg.style),
-                            speed=seg.playback_rate,
-                            latent_sig=_voice_latent_signature(db, seg.voice_id),
+                            style=str(pdata.get("style") or target_style),
+                            speed=target_rate,
+                            latent_sig=_voice_latent_signature(db, target_voice),
                             spoken_text=str(pdata.get("spoken_text") or seg.translated_text),
                             prosody_sig=p_sig,
                         )
-                        seg.cache_key = ck
                         cached_candidate = proj_paths["cache"] / f"{ck}.wav"
-                        if not force_regen and cached_candidate.is_file() and cached_candidate.stat().st_size > 44:
-                            seg.audio_asset_path = str(cached_candidate)
+                        if st_row:
+                            st_row.cache_key = ck
+                            if not force_regen and cached_candidate.is_file() and cached_candidate.stat().st_size > 44:
+                                st_row.audio_asset_path = str(cached_candidate)
+                        if job_mode == "single_voice":
+                            seg.cache_key = ck
+                            if not force_regen and cached_candidate.is_file() and cached_candidate.stat().st_size > 44:
+                                seg.audio_asset_path = str(cached_candidate)
 
         extracted_src_wav.unlink(missing_ok=True)
 
@@ -570,6 +734,7 @@ class DubbingJobManager:
 
         for idx, seg_id in enumerate(todo_ids):
             if cancel_ev.is_set():
+                self._reset_processing_states(dp_id, job_mode)
                 self._update_job(
                     dubbing_job_id,
                     state="CANCELLED",
@@ -580,6 +745,7 @@ class DubbingJobManager:
                 )
                 return
             if pause_ev.is_set():
+                self._reset_processing_states(dp_id, job_mode)
                 self._update_job(
                     dubbing_job_id,
                     state="PAUSED",
@@ -594,10 +760,22 @@ class DubbingJobManager:
                 dp = db.get(DubbingProject, dp_id)
                 if not seg or not dp:
                     continue
+                seg_state = db.scalar(
+                    select(DubbingSegmentState).where(
+                        DubbingSegmentState.dubbing_project_id == dp_id,
+                        DubbingSegmentState.subtitle_segment_id == seg.subtitle_segment_id,
+                        DubbingSegmentState.mode == job_mode,
+                    )
+                )
                 spk_key = (seg.speaker_id or "").strip() or "default_speaker"
                 if spk_key in halted_speakers:
-                    seg.generation_status = "FAILED"
-                    seg.error_message = f"Đã dừng nhân vật '{spk_key}' do lỗi engine trước đó (không tự đổi giọng)."
+                    halt_msg = f"Đã dừng nhân vật '{spk_key}' do lỗi engine trước đó (không tự đổi giọng)."
+                    if seg_state:
+                        seg_state.generation_status = "FAILED"
+                        seg_state.error_message = halt_msg
+                    if job_mode == "single_voice":
+                        seg.generation_status = "FAILED"
+                        seg.error_message = halt_msg
                     failed_count += 1
                     continue
 
@@ -612,8 +790,12 @@ class DubbingJobManager:
                 )
                 next_start_ms = next_seg.start_ms if next_seg else None
 
-                seg.generation_status = "PROCESSING"
-                seg.error_message = None
+                if seg_state:
+                    seg_state.generation_status = "PROCESSING"
+                    seg_state.error_message = None
+                if job_mode == "single_voice":
+                    seg.generation_status = "PROCESSING"
+                    seg.error_message = None
                 mix_cfg_seg = dict(DEFAULT_MIX_SETTINGS)
                 try:
                     mix_cfg_seg.update(json.loads(dp.mix_settings_json or "{}"))
@@ -626,18 +808,19 @@ class DubbingJobManager:
                     if expressive_seg
                     else seg.translated_text
                 )
-                prov_id = seg.provider
-                voice_id = seg.voice_id
-                style = str(prosody_seg.get("style") or seg.style) if expressive_seg else seg.style
-                cache_key = seg.cache_key or f"seg_{seg.id}"
+                prov_id = seg_state.provider if seg_state else seg.provider
+                voice_id = seg_state.voice_id if seg_state else seg.voice_id
+                style = str(prosody_seg.get("style") or (seg_state.style if seg_state else seg.style)) if expressive_seg else (seg_state.style if seg_state else seg.style)
+                cache_key = (seg_state.cache_key if seg_state else seg.cache_key) or f"seg_{seg.id}"
                 start_ms = seg.start_ms
                 end_ms = seg.end_ms
-                rate_locked = seg.rate_locked
-                playback_rate = seg.playback_rate
+                rate_locked = seg_state.rate_locked if seg_state else seg.rate_locked
+                playback_rate = seg_state.playback_rate if seg_state else seg.playback_rate
                 pitch_semitones = float(prosody_seg.get("pitch_semitones", 0.0)) if expressive_seg else 0.0
                 delivery_rate = float(prosody_seg.get("delivery_rate", 1.0)) if (expressive_seg and not rate_locked) else 1.0
                 lang = dp.language_code or "vi"
-                precision = "fp32" if ("fp32" in (seg.model_id or "")) else default_precision
+                eff_mod_id = seg_state.model_id if seg_state else seg.model_id
+                precision = "fp32" if ("fp32" in (eff_mod_id or "")) else default_precision
 
                 voice_exec = resolve_voice_execution_params(
                     db,
@@ -700,8 +883,20 @@ class DubbingJobManager:
                 with session_scope() as db:
                     seg = db.get(DubbingSegment, seg_id)
                     if seg:
-                        seg.generation_status = "FAILED"
-                        seg.error_message = redact_secrets(synth_err or "Tổng hợp audio thất bại.")
+                        st_err = db.scalar(
+                            select(DubbingSegmentState).where(
+                                DubbingSegmentState.dubbing_project_id == dp_id,
+                                DubbingSegmentState.subtitle_segment_id == seg.subtitle_segment_id,
+                                DubbingSegmentState.mode == job_mode,
+                            )
+                        )
+                        err_txt = redact_secrets(synth_err or "Tổng hợp audio thất bại.")
+                        if st_err:
+                            st_err.generation_status = "FAILED"
+                            st_err.error_message = err_txt
+                        if job_mode == "single_voice":
+                            seg.generation_status = "FAILED"
+                            seg.error_message = err_txt
                     spk_row = db.scalar(
                         select(DubbingSpeaker).where(
                             DubbingSpeaker.dubbing_project_id == dp_id,
@@ -743,15 +938,33 @@ class DubbingJobManager:
                 with session_scope() as db:
                     seg = db.get(DubbingSegment, seg_id)
                     if seg:
-                        seg.audio_asset_path = str(cache_wav)
-                        seg.synced_audio_path = str(synced_wav)
-                        seg.audio_duration_ms = int(sync_meta["audio_duration_ms"])
-                        seg.effective_start_ms = int(sync_meta["effective_start_ms"])
-                        seg.effective_end_ms = int(sync_meta["effective_end_ms"])
-                        seg.playback_rate = float(sync_meta["playback_rate"])
-                        seg.sync_warning = sync_meta.get("sync_warning")
-                        seg.generation_status = "SYNCED"
-                        seg.error_message = None
+                        st_ok = db.scalar(
+                            select(DubbingSegmentState).where(
+                                DubbingSegmentState.dubbing_project_id == dp_id,
+                                DubbingSegmentState.subtitle_segment_id == seg.subtitle_segment_id,
+                                DubbingSegmentState.mode == job_mode,
+                            )
+                        )
+                        if st_ok:
+                            st_ok.audio_asset_path = str(cache_wav)
+                            st_ok.synced_audio_path = str(synced_wav)
+                            st_ok.audio_duration_ms = int(sync_meta["audio_duration_ms"])
+                            st_ok.effective_start_ms = int(sync_meta["effective_start_ms"])
+                            st_ok.effective_end_ms = int(sync_meta["effective_end_ms"])
+                            st_ok.playback_rate = float(sync_meta["playback_rate"])
+                            st_ok.sync_warning = sync_meta.get("sync_warning")
+                            st_ok.generation_status = "SYNCED"
+                            st_ok.error_message = None
+                        if job_mode == "single_voice":
+                            seg.audio_asset_path = str(cache_wav)
+                            seg.synced_audio_path = str(synced_wav)
+                            seg.audio_duration_ms = int(sync_meta["audio_duration_ms"])
+                            seg.effective_start_ms = int(sync_meta["effective_start_ms"])
+                            seg.effective_end_ms = int(sync_meta["effective_end_ms"])
+                            seg.playback_rate = float(sync_meta["playback_rate"])
+                            seg.sync_warning = sync_meta.get("sync_warning")
+                            seg.generation_status = "SYNCED"
+                            seg.error_message = None
                 completed_count += 1
             except Exception as exc:
                 failed_count += 1
@@ -760,13 +973,25 @@ class DubbingJobManager:
                 with session_scope() as db:
                     seg = db.get(DubbingSegment, seg_id)
                     if seg:
-                        seg.audio_asset_path = str(cache_wav)
-                        seg.generation_status = "FAILED"
-                        seg.error_message = redact_secrets(str(exc))
+                        st_f = db.scalar(
+                            select(DubbingSegmentState).where(
+                                DubbingSegmentState.dubbing_project_id == dp_id,
+                                DubbingSegmentState.subtitle_segment_id == seg.subtitle_segment_id,
+                                DubbingSegmentState.mode == job_mode,
+                            )
+                        )
+                        if st_f:
+                            st_f.audio_asset_path = str(cache_wav)
+                            st_f.generation_status = "FAILED"
+                            st_f.error_message = redact_secrets(str(exc))
+                        if job_mode == "single_voice":
+                            seg.audio_asset_path = str(cache_wav)
+                            seg.generation_status = "FAILED"
+                            seg.error_message = redact_secrets(str(exc))
 
         if failed_count > 0:
             # Rule Section 13: NEVER mark job COMPLETED when failed segments remain
-            self._run_mix_stage_best_effort(dp_id, project_id)
+            self._run_mix_stage_best_effort(dp_id, project_id, mode=job_mode)
             self._update_job(
                 dubbing_job_id,
                 state="FAILED",
@@ -774,16 +999,16 @@ class DubbingJobManager:
                 completed=completed_count,
                 failed=failed_count,
                 error=first_error or f"{failed_count} câu tạo audio thất bại.",
-                message=f"Hoàn tất {completed_count}/{total_items} câu, còn {failed_count} câu lỗi (không đánh dấu hoàn thành).",
+                message=f"Hoàn tất {completed_count}/{total_items} câu [{mode_label}], còn {failed_count} câu lỗi (không đánh dấu hoàn thành).",
                 finished=True,
             )
             return
 
-        self._run_mix_stage(dubbing_job_id, dp_id, project_id, completed=completed_count, total=total_items)
+        self._run_mix_stage(dubbing_job_id, dp_id, project_id, mode=job_mode, completed=completed_count, total=total_items)
 
-    def _run_mix_stage_best_effort(self, dp_id: str, project_id: str) -> None:
+    def _run_mix_stage_best_effort(self, dp_id: str, project_id: str, *, mode: str = "single_voice") -> None:
         try:
-            self._mix_internal(dp_id, project_id)
+            self._mix_internal(dp_id, project_id, mode=mode)
         except Exception:
             pass
 
@@ -793,22 +1018,24 @@ class DubbingJobManager:
         dp_id: str,
         project_id: str,
         *,
+        mode: str = "single_voice",
         completed: int = 0,
         total: int = 0,
         is_mix_only: bool = False,
     ) -> None:
+        mode_label = "1 giọng" if mode == "single_voice" else "Đa giọng"
         self._update_job(
             dubbing_job_id,
             progress=92.0,
             completed=completed,
             total=total,
-            message="Đang đồng bộ timeline và hòa âm audio FFmpeg (Dialogue Ducking + Limiter)...",
+            message=f"Đang đồng bộ timeline và hòa âm FFmpeg [{mode_label}] (Dialogue Ducking + Limiter)...",
         )
-        mixed_path = self._mix_internal(dp_id, project_id)
+        mixed_path = self._mix_internal(dp_id, project_id, mode=mode)
         done_msg = (
-            f"Đã hòa âm xong {completed} câu lồng tiếng với nhạc nền & hiệu ứng!"
+            f"Đã hòa âm xong {completed} câu lồng tiếng [{mode_label}] với nhạc nền & hiệu ứng!"
             if is_mix_only
-            else "Tạo giọng Local TTS và trộn audio hoàn tất!"
+            else f"Tạo giọng Local TTS [{mode_label}] và trộn audio hoàn tất!"
         )
         self._update_job(
             dubbing_job_id,
@@ -828,13 +1055,14 @@ class DubbingJobManager:
             if dp:
                 dp.status = "READY"
 
-    def _mix_internal(self, dp_id: str, project_id: str) -> Path:
-        proj_paths = resolve_project_dubbing_paths(project_id)
+    def _mix_internal(self, dp_id: str, project_id: str, *, mode: Optional[str] = None) -> Path:
         settings = get_settings()
         with session_scope() as db:
             dp = db.get(DubbingProject, dp_id)
             if not dp:
                 raise RuntimeError("Không tìm thấy DubbingProject.")
+            active_mode = normalize_mode(mode, dp.mode)
+            proj_paths = resolve_mode_paths(project_id, active_mode)
             media = db.scalar(select(MediaFile).where(MediaFile.project_id == project_id))
             segs = list(
                 db.scalars(
@@ -843,6 +1071,15 @@ class DubbingJobManager:
                     .order_by(DubbingSegment.segment_index)
                 ).all()
             )
+            state_by_sub: Dict[str, DubbingSegmentState] = {
+                st.subtitle_segment_id: st
+                for st in db.scalars(
+                    select(DubbingSegmentState).where(
+                        DubbingSegmentState.dubbing_project_id == dp_id,
+                        DubbingSegmentState.mode == active_mode,
+                    )
+                ).all()
+            }
             mix_cfg = dict(DEFAULT_MIX_SETTINGS)
             try:
                 mix_cfg.update(json.loads(dp.mix_settings_json or "{}"))
@@ -853,23 +1090,30 @@ class DubbingJobManager:
             src_video = Path(media.stored_path) if (media and media.stored_path and Path(media.stored_path).is_file()) else None
             total_ms = int(round((media.duration_seconds if media and media.duration_seconds > 0 else 10.0) * 1000.0))
             if segs:
-                max_end = max((s.effective_end_ms or s.end_ms or 0) + (s.offset_ms or 0) for s in segs)
+                max_end = max(
+                    ((state_by_sub[s.subtitle_segment_id].effective_end_ms if s.subtitle_segment_id in state_by_sub else None) or s.end_ms or 0)
+                    + ((state_by_sub[s.subtitle_segment_id].offset_ms if s.subtitle_segment_id in state_by_sub else None) or s.offset_ms or 0)
+                    for s in segs
+                )
                 total_ms = max(total_ms, max_end + 500)
 
             items: List[Dict[str, Any]] = []
             prev_mix_end_ms = 0
             for s in segs:
+                st = state_by_sub.get(s.subtitle_segment_id)
+                if st is None:
+                    continue
                 wav_cand = None
-                if s.synced_audio_path and Path(s.synced_audio_path).is_file():
-                    wav_cand = Path(s.synced_audio_path)
-                elif s.audio_asset_path and Path(s.audio_asset_path).is_file():
-                    wav_cand = Path(s.audio_asset_path)
-                if wav_cand and s.generation_status in {"SYNCED", "COMPLETED", "CACHED"}:
-                    seg_start_ms = max(0, int(s.start_ms) + int(s.offset_ms or 0))
+                if st.synced_audio_path and Path(st.synced_audio_path).is_file():
+                    wav_cand = Path(st.synced_audio_path)
+                elif st.audio_asset_path and Path(st.audio_asset_path).is_file():
+                    wav_cand = Path(st.audio_asset_path)
+                if wav_cand and st.generation_status in {"SYNCED", "COMPLETED", "CACHED"}:
+                    seg_start_ms = max(0, int(s.start_ms) + int(st.offset_ms or 0))
                     # Avoid simultaneous overlapping speech when prior segment ran slightly long
                     if prev_mix_end_ms > seg_start_ms and (prev_mix_end_ms - seg_start_ms) <= 1500:
                         seg_start_ms = prev_mix_end_ms + 60
-                    dur_ms = int(s.audio_duration_ms or 0)
+                    dur_ms = int(st.audio_duration_ms or 0)
                     if dur_ms <= 0:
                         try:
                             dur_ms = int(measure_audio_info(wav_cand)["duration_ms"])
@@ -878,41 +1122,51 @@ class DubbingJobManager:
                     prev_mix_end_ms = seg_start_ms + dur_ms
                     total_ms = max(total_ms, prev_mix_end_ms + 300)
                     p_mix = parse_segment_prosody(s.prosody_json, s.translated_text) if expressive_mix else {}
-                    e_gain = float(p_mix.get("energy_gain", 1.0)) if expressive_mix else 1.0
+                    raw_e = float(p_mix.get("energy_gain", 1.0)) if expressive_mix else 1.0
+                    # Keep expressive dynamics subtle so dialogue loudness stays even across sentences & voices
+                    e_gain = max(0.95, min(1.05, raw_e))
                     items.append(
                         {
                             "path": str(wav_cand),
                             "start_ms": seg_start_ms,
-                            "volume": max(0.0, min(2.5, float(s.volume or 1.0) * e_gain)),
+                            "volume": max(0.0, min(2.5, float(st.volume or 1.0) * e_gain)),
                         }
                     )
 
-        dialogue_wav = proj_paths["exports"] / "dialogue_track.wav"
-        mixed_m4a = proj_paths["exports"] / "mixed_preview.m4a"
-        legacy_mixed_wav = proj_paths["exports"] / "mixed_preview.wav"
+        dialogue_wav = proj_paths["dialogue_wav"]
+        mixed_m4a = proj_paths["mixed_m4a"]
+        mixed_tmp = mixed_m4a.with_suffix(".tmp.m4a")
         try:
             build_dialogue_track_wav(
                 items,
                 dialogue_wav,
                 total_duration_ms=total_ms,
-                temp_dir=settings.temp_dir / f"dub_{dp_id}",
+                temp_dir=settings.temp_dir / f"dub_{dp_id}_{active_mode}",
             )
             mix_dubbing_audio(
                 source_video_path=src_video,
                 dialogue_wav=dialogue_wav,
-                mixed_out_wav=mixed_m4a,
+                mixed_out_wav=mixed_tmp,
                 mix_settings=mix_cfg,
                 total_duration_ms=total_ms,
                 instrumental_wav_path=inst_stem,
             )
+            # Replace previous mix atomically so each mode keeps strictly 1 mixed file
+            if mixed_tmp.is_file():
+                mixed_tmp.replace(mixed_m4a)
+            # Remove obsolete legacy mixed_preview files if present
+            exports_dir = mixed_m4a.parent
+            for legacy_name in ("mixed_preview.m4a", "mixed_preview.wav"):
+                legacy_p = exports_dir / legacy_name
+                if legacy_p.is_file():
+                    legacy_p.unlink(missing_ok=True)
         finally:
-            # Drop heavy temporary PCM16 dialogue track once mixed into compact AAC 192kbps M4A
             dialogue_wav.unlink(missing_ok=True)
-        legacy_mixed_wav.unlink(missing_ok=True)
+            mixed_tmp.unlink(missing_ok=True)
         with session_scope() as db:
             dp = db.get(DubbingProject, dp_id)
             if dp:
-                dp.mixed_audio_path = str(mixed_m4a)
+                set_mode_mixed_path(dp, active_mode, mixed_m4a)
         return mixed_m4a
 
 

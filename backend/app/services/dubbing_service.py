@@ -254,9 +254,14 @@ def sync_subtitles_to_dubbing(db: Session, dp: DubbingProject) -> List[DubbingSe
     )
 
     # Ensure DubbingSpeakers exist for every distinct speaker_id (and default_speaker)
+    all_sp_rows = list(
+        db.scalars(select(DubbingSpeaker).where(DubbingSpeaker.dubbing_project_id == dp.id)).all()
+    )
     speakers_by_key: Dict[str, DubbingSpeaker] = {
-        sp.speaker_key: sp
-        for sp in db.scalars(select(DubbingSpeaker).where(DubbingSpeaker.dubbing_project_id == dp.id)).all()
+        sp.speaker_key: sp for sp in all_sp_rows if sp.status != "merged"
+    }
+    speakers_by_uuid: Dict[str, DubbingSpeaker] = {
+        sp.speaker_uuid: sp for sp in all_sp_rows if sp.speaker_uuid
     }
 
     speaker_keys = ["default_speaker"]
@@ -281,6 +286,7 @@ def sync_subtitles_to_dubbing(db: Session, dp: DubbingProject) -> List[DubbingSe
             db.add(sp)
             db.flush()
             speakers_by_key[sk] = sp
+            speakers_by_uuid[sp.speaker_uuid] = sp
 
     existing_by_sub_id: Dict[str, DubbingSegment] = {
         ds.subtitle_segment_id: ds
@@ -306,14 +312,34 @@ def sync_subtitles_to_dubbing(db: Session, dp: DubbingProject) -> List[DubbingSe
     for seg in sub_segs:
         seen_sub_ids.add(seg.id)
         sk = (seg.speaker_id or "").strip() or "default_speaker"
-        sp = speakers_by_key[sk]
+        ds = existing_by_sub_id.get(seg.id)
+        sp = None
+        if ds is not None and ds.speaker_uuid and ds.speaker_uuid in speakers_by_uuid:
+            cand_sp = speakers_by_uuid[ds.speaker_uuid]
+            if cand_sp.status == "merged" and cand_sp.merged_into_uuid in speakers_by_uuid:
+                cand_sp = speakers_by_uuid[cand_sp.merged_into_uuid]
+            sp = cand_sp
+        if sp is None:
+            sp = speakers_by_key.get(sk) or speakers_by_key.get("default_speaker")
 
-        eff_provider = dp.provider if is_single_voice else sp.provider_id
-        eff_model_id = dp.model_id if is_single_voice else sp.model_id
-        eff_voice_id = dp.default_voice_id if is_single_voice else sp.voice_id
-        eff_style = dp.default_style if is_single_voice else sp.default_style
-        eff_rate = dp.default_speech_rate if is_single_voice else sp.speech_rate
-        eff_vol = 1.0 if is_single_voice else sp.volume
+        # Voice Priority: 1. segment voice_override_id -> 2. speaker voice_id -> 3. project default -> 'Hải Đăng'
+        seg_override = (ds.voice_override_id or "").strip() if ds is not None else ""
+        use_speaker_voice = (not is_single_voice) or (
+            sp is not None and sp.is_auto_detected and ds is not None and ds.speaker_uuid is not None
+        )
+        eff_provider = dp.provider if not use_speaker_voice else (sp.provider_id if sp else dp.provider)
+        eff_model_id = dp.model_id if not use_speaker_voice else (sp.model_id if sp else dp.model_id)
+        if seg_override:
+            eff_voice_id = seg_override
+        elif use_speaker_voice and sp is not None and (sp.voice_id or "").strip():
+            eff_voice_id = sp.voice_id.strip()
+        elif (dp.default_voice_id or "").strip():
+            eff_voice_id = dp.default_voice_id.strip()
+        else:
+            eff_voice_id = "Hải Đăng"
+        eff_style = dp.default_style if not use_speaker_voice else (sp.default_style if sp else dp.default_style)
+        eff_rate = dp.default_speech_rate if not use_speaker_voice else (sp.speech_rate if sp else dp.default_speech_rate)
+        eff_vol = 1.0 if not use_speaker_voice else (sp.volume if sp else 1.0)
 
         start_ms = max(0, int(round(seg.start_seconds * 1000.0)))
         end_ms = max(start_ms + 100, int(round(seg.end_seconds * 1000.0)))
@@ -328,7 +354,6 @@ def sync_subtitles_to_dubbing(db: Session, dp: DubbingProject) -> List[DubbingSe
             prev_spoken_norm = cur_norm
             prev_spoken_end_ms = max(prev_spoken_end_ms, end_ms)
 
-        ds = existing_by_sub_id.get(seg.id)
         seg_prosody = (
             parse_segment_prosody(ds.prosody_json, text)
             if (ds is not None and expressive_on and ds.prosody_json)
@@ -1206,12 +1231,20 @@ def clear_project_cache(db: Session, project_id: str) -> Dict[str, Any]:
 
     dp = db.scalar(select(DubbingProject).where(DubbingProject.project_id == project_id))
     if dp:
+        from app.models import DubbingSegmentState
         segs = db.scalars(select(DubbingSegment).where(DubbingSegment.dubbing_project_id == dp.id)).all()
         for seg in segs:
             seg.audio_asset_path = None
             seg.synced_audio_path = None
             if seg.generation_status in {"CACHED", "COMPLETED", "SYNCED"}:
                 seg.generation_status = "PENDING"
+        seg_states = db.scalars(
+            select(DubbingSegmentState).where(DubbingSegmentState.dubbing_project_id == dp.id)
+        ).all()
+        for st in seg_states:
+            st.audio_asset_path = None
+            if st.generation_status == "CACHED":
+                st.generation_status = "PENDING"
         db.flush()
 
     return {
@@ -1223,28 +1256,107 @@ def clear_project_cache(db: Session, project_id: str) -> Dict[str, Any]:
 
 
 def serialize_speaker(sp: DubbingSpeaker) -> Dict[str, Any]:
+    try:
+        rec_reasons = json.loads(getattr(sp, "recommendation_reason_json", "[]") or "[]")
+    except Exception:
+        rec_reasons = []
+    try:
+        rec_alts = json.loads(getattr(sp, "recommendation_alternatives_json", "[]") or "[]")
+    except Exception:
+        rec_alts = []
+    try:
+        ac_prof = json.loads(getattr(sp, "acoustic_profile_json", "{}") or "{}")
+    except Exception:
+        ac_prof = {}
     return {
         "id": sp.id,
+        "speaker_uuid": sp.speaker_uuid,
         "dubbing_project_id": sp.dubbing_project_id,
         "speaker_key": sp.speaker_key,
         "display_name": sp.display_name,
         "provider_id": sp.provider_id,
         "model_id": sp.model_id,
         "voice_id": sp.voice_id,
+        "voice_locked": bool(getattr(sp, "voice_locked", False)),
+        "recommended_voice_id": getattr(sp, "recommended_voice_id", None),
+        "recommendation_confidence": getattr(sp, "recommendation_confidence", None),
+        "recommendation_reason": rec_reasons if isinstance(rec_reasons, list) else [],
+        "recommendation_alternatives": rec_alts if isinstance(rec_alts, list) else [],
+        "acoustic_profile": ac_prof if isinstance(ac_prof, dict) else {},
         "reference_audio_path": sp.reference_audio_path,
         "voice_inconsistency_warning": sp.voice_inconsistency_warning,
         "default_style": sp.default_style,
         "speech_rate": sp.speech_rate,
         "volume": sp.volume,
+        "status": sp.status,
+        "confidence": sp.confidence,
+        "turn_count": sp.turn_count,
+        "total_speech_seconds": sp.total_speech_seconds,
+        "embedding_cohesion": sp.embedding_cohesion,
+        "f0_median_hz": sp.f0_median_hz,
+        "pitch_band": sp.pitch_band,
+        "vocal_group": sp.vocal_group,
+        "vocal_group_confidence": sp.vocal_group_confidence,
+        "is_auto_detected": bool(sp.is_auto_detected),
+        "merged_into_uuid": sp.merged_into_uuid,
         "notes": sp.notes,
     }
 
 
-def serialize_dubbing_segment(seg: DubbingSegment) -> Dict[str, Any]:
+def serialize_dubbing_segment(
+    seg: DubbingSegment,
+    *,
+    mode_state: Optional[Any] = None,
+    mode: Optional[str] = None,
+    speaker_voice_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    if mode_state is not None:
+        eff_voice_id = mode_state.voice_id
+        eff_style = mode_state.style
+        eff_provider = mode_state.provider
+        eff_model_id = mode_state.model_id
+        eff_cache_key = mode_state.cache_key
+        eff_asset = mode_state.audio_asset_path
+        eff_synced = mode_state.synced_audio_path
+        eff_dur_ms = mode_state.audio_duration_ms
+        eff_start = mode_state.effective_start_ms
+        eff_end = mode_state.effective_end_ms
+        eff_rate = mode_state.playback_rate
+        eff_vol = mode_state.volume
+        eff_offset = mode_state.offset_ms
+        eff_status = mode_state.generation_status
+        eff_warn = mode_state.sync_warning
+        eff_err = mode_state.error_message
+        eff_rate_locked = mode_state.rate_locked
+        eff_mode = mode_state.mode
+    else:
+        eff_voice_id = seg.voice_id
+        eff_style = seg.style
+        eff_provider = seg.provider
+        eff_model_id = seg.model_id
+        eff_cache_key = seg.cache_key
+        eff_asset = seg.audio_asset_path
+        eff_synced = seg.synced_audio_path
+        eff_dur_ms = seg.audio_duration_ms
+        eff_start = seg.effective_start_ms
+        eff_end = seg.effective_end_ms
+        eff_rate = seg.playback_rate
+        eff_vol = seg.volume
+        eff_offset = seg.offset_ms
+        eff_status = seg.generation_status
+        eff_warn = seg.sync_warning
+        eff_err = seg.error_message
+        eff_rate_locked = seg.rate_locked
+        eff_mode = mode or "single_voice"
+
     has_audio = bool(
-        (seg.synced_audio_path and Path(seg.synced_audio_path).is_file())
-        or (seg.audio_asset_path and Path(seg.audio_asset_path).is_file())
+        (eff_synced and Path(eff_synced).is_file())
+        or (eff_asset and Path(eff_asset).is_file())
     )
+    if eff_mode == "single_voice":
+        voice_source = "project_default"
+    else:
+        voice_source = "segment_override" if seg.voice_override_id else ("speaker_default" if seg.speaker_uuid else "project_default")
     return {
         "id": seg.id,
         "dubbing_project_id": seg.dubbing_project_id,
@@ -1258,34 +1370,50 @@ def serialize_dubbing_segment(seg: DubbingSegment) -> Dict[str, Any]:
         "start_ms": seg.start_ms,
         "end_ms": seg.end_ms,
         "speaker_id": seg.speaker_id,
-        "voice_id": seg.voice_id,
-        "style": seg.style,
-        "provider": seg.provider,
-        "model_id": seg.model_id,
-        "cache_key": seg.cache_key,
-        "audio_asset_path": seg.audio_asset_path,
-        "synced_audio_path": seg.synced_audio_path,
-        "audio_duration_ms": seg.audio_duration_ms,
-        "effective_start_ms": seg.effective_start_ms,
-        "effective_end_ms": seg.effective_end_ms,
-        "playback_rate": seg.playback_rate,
-        "volume": seg.volume,
-        "offset_ms": seg.offset_ms,
-        "generation_status": seg.generation_status,
-        "sync_warning": seg.sync_warning,
-        "error_message": seg.error_message,
-        "rate_locked": seg.rate_locked,
+        "speaker_uuid": seg.speaker_uuid,
+        "speaker_voice_id": speaker_voice_id or (eff_voice_id if not seg.voice_override_id else None),
+        "mode": eff_mode,
+        "voice_id": eff_voice_id,
+        "voice_override_id": seg.voice_override_id,
+        "voice_source": voice_source,
+        "diarization_confidence": seg.diarization_confidence,
+        "diarization_status": seg.diarization_status,
+        "multi_speaker_overlap": bool(seg.multi_speaker_overlap),
+        "style": eff_style,
+        "provider": eff_provider,
+        "model_id": eff_model_id,
+        "cache_key": eff_cache_key,
+        "audio_asset_path": eff_asset,
+        "synced_audio_path": eff_synced,
+        "audio_duration_ms": eff_dur_ms,
+        "effective_start_ms": eff_start,
+        "effective_end_ms": eff_end,
+        "playback_rate": eff_rate,
+        "volume": eff_vol,
+        "offset_ms": eff_offset,
+        "generation_status": eff_status,
+        "sync_warning": eff_warn,
+        "error_message": eff_err,
+        "rate_locked": eff_rate_locked,
         "has_audio": has_audio,
         "prosody": parse_segment_prosody(seg.prosody_json, seg.translated_text),
     }
 
 
 def serialize_dubbing_job(job: DubbingJob) -> Dict[str, Any]:
+    job_mode: Optional[str] = None
+    try:
+        opts = json.loads(job.options_json or "{}")
+        if isinstance(opts, dict) and opts.get("mode") in {"single_voice", "multi_speaker"}:
+            job_mode = str(opts["mode"])
+    except Exception:
+        pass
     return {
         "id": job.id,
         "dubbing_project_id": job.dubbing_project_id,
         "project_id": job.project_id,
         "job_type": job.job_type,
+        "mode": job_mode,
         "state": job.state,
         "progress_percent": job.progress_percent,
         "current_step_message": job.current_step_message,
@@ -1301,7 +1429,21 @@ def serialize_dubbing_job(job: DubbingJob) -> Dict[str, Any]:
     }
 
 
-def build_dubbing_state_payload(db: Session, dp: DubbingProject) -> Dict[str, Any]:
+def build_dubbing_state_payload(
+    db: Session,
+    dp: DubbingProject,
+    *,
+    mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    from app.services.dubbing_mode_service import (
+        compute_mode_counts,
+        ensure_mode_segment_states,
+        get_mode_mixed_path,
+        normalize_mode,
+        summarize_mode_state,
+    )
+
+    active_mode = normalize_mode(mode, dp.mode)
     speakers = list(
         db.scalars(select(DubbingSpeaker).where(DubbingSpeaker.dubbing_project_id == dp.id).order_by(DubbingSpeaker.speaker_key)).all()
     )
@@ -1318,33 +1460,45 @@ def build_dubbing_state_payload(db: Session, dp: DubbingProject) -> Dict[str, An
             mix_settings.update(parsed_mix)
     except Exception:
         pass
+    expressive_on = bool(mix_settings.get("expressive_mode", True))
 
-    counts = {
-        "total": len(segments),
-        "pending": sum(1 for s in segments if s.generation_status == "PENDING"),
-        "processing": sum(1 for s in segments if s.generation_status == "PROCESSING"),
-        "completed": sum(1 for s in segments if s.generation_status in {"COMPLETED", "SYNCED"}),
-        "failed": sum(1 for s in segments if s.generation_status == "FAILED"),
-        "cached": sum(1 for s in segments if s.generation_status == "CACHED"),
-        "skipped": sum(1 for s in segments if s.generation_status == "SKIPPED"),
-    }
+    mode_states_map = ensure_mode_segment_states(
+        db,
+        dp,
+        active_mode,
+        compute_cache_key_fn=compute_tts_cache_key,
+        voice_latent_sig_fn=_voice_latent_signature,
+        parse_prosody_fn=parse_segment_prosody,
+        prosody_sig_fn=prosody_cache_signature,
+        expressive_enabled=expressive_on,
+    )
+    mode_states_list = [mode_states_map[s.subtitle_segment_id] for s in segments if s.subtitle_segment_id in mode_states_map]
+    counts = compute_mode_counts(mode_states_list)
 
+    active_mixed_p = get_mode_mixed_path(dp, active_mode)
     has_real_dub_audio = counts["completed"] > 0 or any(
-        s.generation_status in {"COMPLETED", "SYNCED", "CACHED"}
+        st.generation_status in {"COMPLETED", "SYNCED", "CACHED"}
         and (
-            (s.synced_audio_path and Path(s.synced_audio_path).is_file())
-            or (s.audio_asset_path and Path(s.audio_asset_path).is_file())
+            (st.synced_audio_path and Path(st.synced_audio_path).is_file())
+            or (st.audio_asset_path and Path(st.audio_asset_path).is_file())
         )
-        for s in segments
+        for st in mode_states_list
     )
 
+    mode_summaries = {
+        "single_voice": summarize_mode_state(db, dp, "single_voice"),
+        "multi_speaker": summarize_mode_state(db, dp, "multi_speaker"),
+    }
+
+    speakers_by_uuid = {sp.speaker_uuid: sp for sp in speakers if sp.speaker_uuid}
     return {
         "dubbing_project": {
             "id": dp.id,
             "project_id": dp.project_id,
             "track_id": dp.track_id,
             "approval_mode": dp.approval_mode,
-            "mode": dp.mode,
+            "mode": active_mode,
+            "persisted_mode": dp.mode,
             "provider": dp.provider,
             "model_id": dp.model_id,
             "language_code": dp.language_code,
@@ -1356,13 +1510,26 @@ def build_dubbing_state_payload(db: Session, dp: DubbingProject) -> Dict[str, An
             "separation_mode": dp.separation_mode,
             "separation_quality_note": dp.separation_quality_note,
             "separated_stems_available": bool(dp.separated_bg_path and Path(dp.separated_bg_path).is_file()),
-            "expressive_mode": bool(mix_settings.get("expressive_mode", True)),
-            "mixed_audio_path": dp.mixed_audio_path,
-            "mixed_audio_available": bool(has_real_dub_audio and dp.mixed_audio_path and Path(dp.mixed_audio_path).is_file()),
+            "expressive_mode": expressive_on,
+            "mixed_audio_path": str(active_mixed_p) if active_mixed_p else None,
+            "mixed_audio_mtime": int(active_mixed_p.stat().st_mtime * 1000) if (active_mixed_p and active_mixed_p.is_file()) else 0,
+            "mixed_audio_available": bool(has_real_dub_audio and active_mixed_p and active_mixed_p.is_file()),
+            "mixed_single_audio_available": bool(mode_summaries["single_voice"]["mixed_audio_available"]),
+            "mixed_multi_audio_available": bool(mode_summaries["multi_speaker"]["mixed_audio_available"]),
             "legacy_gemini_migrated": bool(dp.legacy_gemini_migrated),
         },
+        "active_mode": active_mode,
+        "mode_summaries": mode_summaries,
         "speakers": [serialize_speaker(sp) for sp in speakers],
-        "segments": [serialize_dubbing_segment(seg) for seg in segments],
+        "segments": [
+            serialize_dubbing_segment(
+                seg,
+                mode_state=mode_states_map.get(seg.subtitle_segment_id),
+                mode=active_mode,
+                speaker_voice_id=(speakers_by_uuid[seg.speaker_uuid].voice_id if seg.speaker_uuid in speakers_by_uuid else None),
+            )
+            for seg in segments
+        ],
         "counts": counts,
         "latest_job": serialize_dubbing_job(latest_job) if latest_job else None,
         "cache_stats": get_project_cache_stats(dp.project_id),

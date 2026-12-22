@@ -327,6 +327,52 @@ def _mix_segment_batch(
     return out_wav
 
 
+def _compute_active_rms_gain(
+    wav_path: Path,
+    *,
+    target_dbfs: float = -19.5,
+    min_gain: float = 0.55,
+    max_gain: float = 2.0,
+    peak_ceiling: float = 0.92,
+) -> float:
+    """Compute a peak-safe gain factor so active speech RMS matches target_dbfs uniformly across voices."""
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            if wf.getsampwidth() != 2 or wf.getnchannels() not in (1, 2):
+                return 1.0
+            ch = wf.getnchannels()
+            n_frames = wf.getnframes()
+            if n_frames <= 0:
+                return 1.0
+            raw = wf.readframes(n_frames)
+        if not raw:
+            return 1.0
+        arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        if ch == 2:
+            mono = arr.reshape(-1, 2).mean(axis=1)
+        else:
+            mono = arr
+        peak = float(np.max(np.abs(mono))) if mono.size else 0.0
+        if peak < 1e-4:
+            return 1.0
+        # Measure active speech energy (ignore silence & low-level pauses)
+        thresh = max(0.01, peak * 0.08)
+        active = mono[np.abs(mono) >= thresh]
+        if active.size < 16:
+            active = mono
+        rms = float(np.sqrt(np.mean(active * active)))
+        if rms < 1e-5:
+            return 1.0
+        target_rms = 10.0 ** (target_dbfs / 20.0)
+        gain = target_rms / rms
+        gain = max(min_gain, min(max_gain, gain))
+        # Enforce peak ceiling to prevent clipping
+        peak_safe = peak_ceiling / peak
+        return float(min(gain, peak_safe))
+    except Exception:
+        return 1.0
+
+
 def _build_dialogue_track_numpy(
     valid: List[Dict[str, Any]],
     dialogue_wav: Path,
@@ -335,6 +381,7 @@ def _build_dialogue_track_numpy(
     """
     Stream-mix arbitrary numbers of 48kHz PCM16 WAV segments directly into one stereo 48kHz PCM16 WAV
     using bounded 10s NumPy windows (~4 MB peak RAM, zero intermediate stem files, zero FFmpeg spawns).
+    Normalizes active speech RMS across segments so every sentence and speaker sits at even loudness.
     Returns False cleanly if any segment is non-48kHz/non-PCM16 so caller can fall back to FFmpeg.
     """
     target_sr = 48000
@@ -348,7 +395,9 @@ def _build_dialogue_track_numpy(
         n_f = int(hdr["n_frames"])
         if n_f <= 0:
             continue
-        vol = max(0.0, min(3.0, float(item.get("volume", 1.0))))
+        user_vol = max(0.0, min(3.0, float(item.get("volume", 1.0))))
+        norm_gain = _compute_active_rms_gain(p) if user_vol > 0.0 else 1.0
+        vol = max(0.0, min(3.0, user_vol * norm_gain))
         segments_meta.append((p, start_f, start_f + n_f, int(hdr["channels"]), vol))
 
     total_frames = max(target_sr // 2, int(round(max(500, total_duration_ms) * (target_sr / 1000.0))))

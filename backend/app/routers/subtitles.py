@@ -511,9 +511,9 @@ def extend_subtitles_cps_timing(project_id: str, db: Session = Depends(get_db)):
     if not segs:
         return {"updated_count": 0, "segments": []}
 
-    media = db.get(MediaFile, project.media_id) if project.media_id else None
+    media = db.scalar(select(MediaFile).where(MediaFile.project_id == project_id))
     media_dur = float(media.duration_seconds) if (media and media.duration_seconds) else None
-    limits = SubtitleLimits.from_app_config(get_app_settings(db))
+    limits = SubtitleLimits.from_app_config(get_app_config(db))
     before = _capture_track_snapshot(db, track.id)
     updated_count = extend_segment_timings_for_cps(
         list(segs),

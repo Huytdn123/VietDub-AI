@@ -22,8 +22,17 @@ from app.media.dubbing_audio import (
 )
 from app.media.ffmpeg import burn_in_subtitles, mux_soft_subtitles, probe_media
 from app.media.subtitle_io import extract_tight_ocr_roi_fallback, format_ass, format_srt
-from app.models import DubbingJob, DubbingProject, DubbingSegment, DubbingSpeaker, ExportJob, MediaFile, Project, SubtitleSegment, SubtitleTrack
+from app.models import DubbingJob, DubbingProject, DubbingSegment, DubbingSegmentState, DubbingSpeaker, ExportJob, MediaFile, Project, SubtitleSegment, SubtitleTrack
+from app.services.dubbing_mode_service import (
+    clear_mode_synced_audio,
+    ensure_mode_segment_states,
+    get_mode_mixed_path,
+    normalize_mode,
+    reset_mode_dubbing,
+    summarize_mode_state,
+)
 from app.pipeline.dubbing_worker import dubbing_job_manager
+from app.pipeline.speaker_worker import speaker_job_manager
 from app.pipeline.events import format_sse_data, job_event_bus
 from app.providers.tts import DEFAULT_LOCAL_TTS_ENGINE, DEFAULT_LOCAL_TTS_PRECISION, get_tts_provider, list_tts_providers
 from app.providers.tts.base import LocalTTSProviderError
@@ -104,6 +113,9 @@ class VoiceMetadataUpdateRequest(BaseModel):
     description: Optional[str] = Field(default=None, max_length=500)
     gender: Optional[str] = Field(default=None, max_length=32)
     accent: Optional[str] = Field(default=None, max_length=64)
+    age_group: Optional[str] = Field(default=None, max_length=32)
+    voice_tone: Optional[List[str]] = None
+    style: Optional[List[str]] = None
 
 
 class AiSmartMapRequest(BaseModel):
@@ -129,12 +141,18 @@ class DubbingSettingsUpdateRequest(BaseModel):
 
 
 class DubbingGenerateRequest(BaseModel):
+    mode: Optional[Literal["single_voice", "multi_speaker"]] = None
     segment_ids: List[str] = Field(default_factory=list)
     speaker_key: Optional[str] = None
     force_regenerate: bool = False
 
 
+class DubbingMixRequest(BaseModel):
+    mode: Optional[Literal["single_voice", "multi_speaker"]] = None
+
+
 class DubbingSegmentUpdateRequest(BaseModel):
+    mode: Optional[Literal["single_voice", "multi_speaker"]] = None
     offset_ms: Optional[int] = Field(default=None, ge=-10000, le=10000)
     volume: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     playback_rate: Optional[float] = Field(default=None, ge=0.75, le=1.5)
@@ -146,6 +164,7 @@ class DubbingSegmentUpdateRequest(BaseModel):
 
 
 class DubbingExportRequest(BaseModel):
+    mode: Literal["single_voice", "multi_speaker"] = "single_voice"
     format: Literal["mp4", "wav", "m4a", "mp3"] = "mp4"
     output_filename: Optional[str] = Field(default=None, max_length=180)
     keep_original_audio_track: bool = True
@@ -455,9 +474,16 @@ async def clone_voice_endpoint(
 
 
 @router.delete("/dubbing/voices/{voice_id}")
-def remove_voice(voice_id: str, db: Session = Depends(get_db)):
+def remove_voice(
+    voice_id: str,
+    force: bool = Query(default=False),
+    db: Session = Depends(get_db),
+):
     try:
-        return delete_cloned_voice(db, voice_id)
+        res = delete_cloned_voice(db, voice_id, force=force)
+        if res.get("requires_confirmation"):
+            raise HTTPException(status_code=409, detail=res)
+        return res
     except ValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -474,6 +500,9 @@ def update_voice_meta_endpoint(
         description=payload.description,
         gender=payload.gender,
         accent=payload.accent,
+        age_group=payload.age_group,
+        voice_tone=payload.voice_tone,
+        style=payload.style,
     )
 
 
@@ -512,27 +541,44 @@ def assign_speaker_voice(
 @router.get("/projects/{project_id}/dubbing/summary")
 def get_project_dubbing_summary(
     project_id: str,
+    mode: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
 ):
-    """Lightweight read-only dubbing summary for SubtitleEditor (no sync writes, no cache walk)."""
+    """Lightweight read-only per-mode dubbing summary for SubtitleEditor."""
     dp = db.scalar(select(DubbingProject).where(DubbingProject.project_id == project_id))
     if not dp:
         return {
             "exists": False,
+            "mode": normalize_mode(mode),
             "has_any_dubbed_audio": False,
             "mixed_audio_available": False,
+            "mixed_single_audio_available": False,
+            "mixed_multi_audio_available": False,
             "source_mode": "vocal_removed_bg",
             "counts": {"total": 0, "completed": 0, "cached": 0, "pending": 0, "failed": 0},
             "dubbed_subtitle_segment_ids": [],
         }
+    target_mode = normalize_mode(mode, dp.mode)
     rows = db.execute(
         select(
-            DubbingSegment.subtitle_segment_id,
-            DubbingSegment.generation_status,
-            DubbingSegment.synced_audio_path,
-            DubbingSegment.audio_asset_path,
-        ).where(DubbingSegment.dubbing_project_id == dp.id)
+            DubbingSegmentState.subtitle_segment_id,
+            DubbingSegmentState.generation_status,
+            DubbingSegmentState.synced_audio_path,
+            DubbingSegmentState.audio_asset_path,
+        ).where(
+            DubbingSegmentState.dubbing_project_id == dp.id,
+            DubbingSegmentState.mode == target_mode,
+        )
     ).all()
+    if not rows and target_mode == "single_voice":
+        rows = db.execute(
+            select(
+                DubbingSegment.subtitle_segment_id,
+                DubbingSegment.generation_status,
+                DubbingSegment.synced_audio_path,
+                DubbingSegment.audio_asset_path,
+            ).where(DubbingSegment.dubbing_project_id == dp.id)
+        ).all()
     counts = {
         "total": len(rows),
         "completed": 0,
@@ -567,11 +613,17 @@ def get_project_dubbing_summary(
             mix_cfg.update(parsed_mix)
     except Exception:
         pass
-    mixed_available = bool(has_any_dubbed_audio and dp.mixed_audio_path and Path(dp.mixed_audio_path).is_file())
+    single_p = get_mode_mixed_path(dp, "single_voice")
+    multi_p = get_mode_mixed_path(dp, "multi_speaker")
+    active_p = single_p if target_mode == "single_voice" else multi_p
+    mixed_available = bool(has_any_dubbed_audio and active_p is not None and active_p.is_file())
     return {
         "exists": True,
+        "mode": target_mode,
         "has_any_dubbed_audio": has_any_dubbed_audio,
         "mixed_audio_available": mixed_available,
+        "mixed_single_audio_available": bool(single_p is not None and single_p.is_file()),
+        "mixed_multi_audio_available": bool(multi_p is not None and multi_p.is_file()),
         "source_mode": str(mix_cfg.get("source_mode") or "vocal_removed_bg"),
         "counts": counts,
         "dubbed_subtitle_segment_ids": dubbed_subtitle_segment_ids,
@@ -582,21 +634,26 @@ def get_project_dubbing_summary(
 def get_project_dubbing(
     project_id: str,
     track_id: Optional[str] = Query(default=None),
+    mode: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
 ):
     _apply_local_cfg_to_manager(db)
     try:
         dp = ensure_dubbing_project(db, project_id, track_id=track_id, skip_sync_if_unchanged=True)
-        return build_dubbing_state_payload(db, dp)
+        return build_dubbing_state_payload(db, dp, mode=mode)
     except ValidationError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.post("/projects/{project_id}/dubbing/sync")
-def sync_project_dubbing(project_id: str, db: Session = Depends(get_db)):
+def sync_project_dubbing(
+    project_id: str,
+    mode: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+):
     dp = ensure_dubbing_project(db, project_id)
     sync_subtitles_to_dubbing(db, dp)
-    return build_dubbing_state_payload(db, dp)
+    return build_dubbing_state_payload(db, dp, mode=mode)
 
 
 @router.post("/projects/{project_id}/dubbing/auto-assign-voices")
@@ -682,17 +739,18 @@ def update_project_dubbing_settings(
         cur_mix.update({k: v for k, v in payload.mix_settings.items() if v is not None})
         dp.mix_settings_json = json.dumps(cur_mix, ensure_ascii=False)
 
-    # Propagate default provider/voice change cleanly to uncustomized default_speaker if requested
+    # Propagate default provider/voice change ONLY to default_speaker (NEVER overwrite multi-speaker or locked speakers!)
     speakers = db.scalars(select(DubbingSpeaker).where(DubbingSpeaker.dubbing_project_id == dp.id)).all()
     if (
         payload.provider is not None
         or payload.default_voice_id is not None
         or payload.precision is not None
         or payload.default_speech_rate is not None
-        or dp.mode == "single_voice"
     ):
         for sp in speakers:
-            if dp.mode == "single_voice" or sp.speaker_key == "default_speaker" or len(speakers) == 1:
+            is_default_row = sp.speaker_key == "default_speaker"
+            is_unlocked_solo = len(speakers) == 1 and not bool(getattr(sp, "voice_locked", False))
+            if is_default_row or is_unlocked_solo:
                 sp.provider_id = dp.provider
                 sp.model_id = dp.model_id
                 sp.voice_id = dp.default_voice_id
@@ -701,7 +759,7 @@ def update_project_dubbing_settings(
                 sp.voice_inconsistency_warning = None
 
     sync_subtitles_to_dubbing(db, dp)
-    return build_dubbing_state_payload(db, dp)
+    return build_dubbing_state_payload(db, dp, mode=payload.mode or dp.mode)
 
 
 @router.put("/projects/{project_id}/dubbing/segments/{segment_id}")
@@ -717,16 +775,39 @@ def update_dubbing_segment(
     seg = db.get(DubbingSegment, segment_id)
     if not seg or seg.dubbing_project_id != dp.id:
         raise HTTPException(status_code=404, detail="Không tìm thấy phân đoạn lồng tiếng.")
+    target_mode = normalize_mode(payload.mode, dp.mode)
+    st_row = db.scalar(
+        select(DubbingSegmentState).where(
+            DubbingSegmentState.dubbing_project_id == dp.id,
+            DubbingSegmentState.subtitle_segment_id == seg.subtitle_segment_id,
+            DubbingSegmentState.mode == target_mode,
+        )
+    )
     if payload.offset_ms is not None:
-        seg.offset_ms = payload.offset_ms
+        if st_row:
+            st_row.offset_ms = payload.offset_ms
+        if target_mode == "single_voice":
+            seg.offset_ms = payload.offset_ms
     if payload.volume is not None:
-        seg.volume = payload.volume
+        if st_row:
+            st_row.volume = payload.volume
+        if target_mode == "single_voice":
+            seg.volume = payload.volume
     if payload.playback_rate is not None:
-        seg.playback_rate = payload.playback_rate
+        if st_row:
+            st_row.playback_rate = payload.playback_rate
+        if target_mode == "single_voice":
+            seg.playback_rate = payload.playback_rate
     if payload.rate_locked is not None:
-        seg.rate_locked = payload.rate_locked
+        if st_row:
+            st_row.rate_locked = payload.rate_locked
+        if target_mode == "single_voice":
+            seg.rate_locked = payload.rate_locked
     if payload.style is not None:
-        seg.style = payload.style
+        if st_row:
+            st_row.style = payload.style
+        if target_mode == "single_voice":
+            seg.style = payload.style
     if payload.emotion is not None or payload.spoken_text is not None:
         cur_pros = parse_segment_prosody(seg.prosody_json, seg.translated_text)
         if payload.emotion is not None:
@@ -749,35 +830,42 @@ def update_dubbing_segment(
                 cur_pros["custom_spoken"] = True
                 cur_pros["source"] = "manual"
         seg.prosody_json = json.dumps(cur_pros, ensure_ascii=False)
+        for st_any in db.scalars(
+            select(DubbingSegmentState).where(
+                DubbingSegmentState.dubbing_project_id == dp.id,
+                DubbingSegmentState.subtitle_segment_id == seg.subtitle_segment_id,
+            )
+        ).all():
+            if st_any.generation_status in {"SYNCED", "COMPLETED", "CACHED"}:
+                st_any.generation_status = "PENDING"
         if seg.generation_status in {"SYNCED", "COMPLETED", "CACHED"}:
             seg.generation_status = "PENDING"
         sync_subtitles_to_dubbing(db, dp)
     if payload.generation_status is not None:
         if payload.generation_status == "SKIPPED":
+            # Only remove synced file for target_mode; preserve shared cache if referenced elsewhere!
             dubbing_root = get_settings().dubbing_dir.resolve()
-            for p_attr in ("synced_audio_path", "audio_asset_path"):
-                raw_p = getattr(seg, p_attr, None)
-                if raw_p:
-                    try:
-                        p = Path(raw_p).resolve()
-                        if p.is_relative_to(dubbing_root) and p.is_file():
-                            other_ref = db.scalar(
-                                select(DubbingSegment.id).where(
-                                    DubbingSegment.id != seg.id,
-                                    (DubbingSegment.audio_asset_path == raw_p)
-                                    | (DubbingSegment.synced_audio_path == raw_p),
-                                )
-                            )
-                            if not other_ref:
-                                p.unlink(missing_ok=True)
-                    except Exception:
-                        pass
-                setattr(seg, p_attr, None)
-            seg.audio_duration_ms = None
-            seg.error_message = None
-        seg.generation_status = payload.generation_status
+            if st_row and st_row.synced_audio_path:
+                try:
+                    p = Path(st_row.synced_audio_path).resolve()
+                    if p.is_relative_to(dubbing_root) and p.is_file():
+                        p.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                st_row.synced_audio_path = None
+                st_row.audio_duration_ms = None
+                st_row.error_message = None
+            if target_mode == "single_voice":
+                seg.synced_audio_path = None
+                seg.audio_duration_ms = None
+                seg.error_message = None
+                seg.generation_status = "SKIPPED"
+        elif target_mode == "single_voice":
+            seg.generation_status = payload.generation_status
+        if st_row:
+            st_row.generation_status = payload.generation_status
     db.flush()
-    return serialize_dubbing_segment(seg)
+    return serialize_dubbing_segment(seg, mode_state=st_row, mode=target_mode)
 
 
 @router.post("/projects/{project_id}/dubbing/generate")
@@ -795,6 +883,11 @@ def generate_project_dubbing(
             DubbingJob.state.in_(["PENDING", "RUNNING", "PROCESSING"]),
         )
     )
+    if speaker_job_manager.has_active_jobs():
+        raise HTTPException(
+            status_code=409,
+            detail="Đang chạy phân tích người nói (chỉ âm thanh) — vui lòng chờ hoàn tất trước khi tạo giọng đọc để bảo vệ RAM.",
+        )
     if active:
         raise HTTPException(status_code=409, detail="Dự án đang có tác vụ tạo giọng đọc Local TTS chạy nền.")
 
@@ -828,14 +921,55 @@ def generate_project_dubbing(
         if sp:
             sp.voice_inconsistency_warning = None
 
+    target_mode = normalize_mode(payload.mode, dp.mode)
+    # Immediately reflect queued/processing state on existing mode rows so UI updates on frame 0
+    target_seg_ids = set(payload.segment_ids or [])
+    if target_seg_ids or payload.force_regenerate or payload.speaker_key:
+        seg_rows = list(
+            db.scalars(
+                select(DubbingSegment).where(DubbingSegment.dubbing_project_id == dp.id)
+            ).all()
+        )
+        st_rows_by_sub = {
+            st.subtitle_segment_id: st
+            for st in db.scalars(
+                select(DubbingSegmentState).where(
+                    DubbingSegmentState.dubbing_project_id == dp.id,
+                    DubbingSegmentState.mode == target_mode,
+                )
+            ).all()
+        }
+        next_status = "PROCESSING" if len(target_seg_ids) == 1 else "PENDING"
+        for seg_r in seg_rows:
+            st_r = st_rows_by_sub.get(seg_r.subtitle_segment_id)
+            if not st_r:
+                continue
+            if not (seg_r.translated_text or "").strip():
+                continue
+            if target_seg_ids and seg_r.id not in target_seg_ids:
+                continue
+            if not target_seg_ids and st_r.generation_status == "SKIPPED":
+                continue
+            if payload.speaker_key:
+                spk_k = (seg_r.speaker_id or "").strip() or "default_speaker"
+                if spk_k != payload.speaker_key:
+                    continue
+            st_r.generation_status = next_status
+            st_r.error_message = None
+            if target_mode == "single_voice":
+                seg_r.generation_status = next_status
+                seg_r.error_message = None
+
+    job_opts = payload.model_dump()
+    job_opts["mode"] = target_mode
     job = DubbingJob(
         dubbing_project_id=dp.id,
         project_id=project_id,
         job_type="generate",
         state="PENDING",
         progress_percent=0.0,
-        current_step_message="Đã đưa tác vụ Local TTS vào hàng đợi...",
-        options_json=json.dumps(payload.model_dump(), ensure_ascii=False),
+        current_step_message=f"Đã đưa tác vụ Local TTS [{'1 giọng' if target_mode == 'single_voice' else 'Đa giọng'}] vào hàng đợi...",
+        options_json=json.dumps(job_opts, ensure_ascii=False),
     )
     db.add(job)
     db.flush()
@@ -848,16 +982,27 @@ def generate_project_dubbing(
 
 
 @router.post("/projects/{project_id}/dubbing/segments/{segment_id}/retry")
-def retry_dubbing_segment(project_id: str, segment_id: str, db: Session = Depends(get_db)):
+def retry_dubbing_segment(
+    project_id: str,
+    segment_id: str,
+    mode: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    norm_mode = normalize_mode(mode) if mode else None
     return generate_project_dubbing(
         project_id,
-        DubbingGenerateRequest(segment_ids=[segment_id], force_regenerate=True),
+        DubbingGenerateRequest(mode=norm_mode, segment_ids=[segment_id], force_regenerate=True),  # type: ignore[arg-type]
         db,
     )
 
 
 @router.get("/projects/{project_id}/dubbing/segments/{segment_id}/audio")
-def stream_segment_audio(project_id: str, segment_id: str, db: Session = Depends(get_db)):
+def stream_segment_audio(
+    project_id: str,
+    segment_id: str,
+    mode: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+):
     dp = db.scalar(select(DubbingProject).where(DubbingProject.project_id == project_id))
     if not dp:
         raise HTTPException(status_code=404, detail="Không tìm thấy dự án lồng tiếng.")
@@ -865,34 +1010,63 @@ def stream_segment_audio(project_id: str, segment_id: str, db: Session = Depends
     if not seg or seg.dubbing_project_id != dp.id:
         raise HTTPException(status_code=404, detail="Không tìm thấy phân đoạn.")
 
+    target_mode = normalize_mode(mode, dp.mode)
+    st_row = db.scalar(
+        select(DubbingSegmentState).where(
+            DubbingSegmentState.dubbing_project_id == dp.id,
+            DubbingSegmentState.subtitle_segment_id == seg.subtitle_segment_id,
+            DubbingSegmentState.mode == target_mode,
+        )
+    )
     proj_paths = resolve_project_dubbing_paths(project_id)
-    for cand in (seg.synced_audio_path, seg.audio_asset_path):
+    cands = (
+        (st_row.synced_audio_path, st_row.audio_asset_path)
+        if st_row is not None
+        else ((seg.synced_audio_path, seg.audio_asset_path) if target_mode == "single_voice" else ())
+    )
+    for cand in cands:
         if cand and Path(cand).is_file():
             resolved = Path(cand).resolve()
             if resolved.is_relative_to(proj_paths["root"].resolve()):
-                return FileResponse(path=str(resolved), media_type="audio/wav", filename=resolved.name)
-    raise HTTPException(status_code=404, detail="Phân đoạn này chưa có file audio.")
+                return FileResponse(
+                    path=str(resolved),
+                    media_type="audio/wav",
+                    filename=resolved.name,
+                    headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
+                )
+    raise HTTPException(status_code=404, detail="Phân đoạn này chưa có file audio ở chế độ đang chọn.")
 
 
 @router.post("/projects/{project_id}/dubbing/mix")
-def mix_project_dubbing(project_id: str, db: Session = Depends(get_db)):
+def mix_project_dubbing(
+    project_id: str,
+    payload: DubbingMixRequest = DubbingMixRequest(),
+    db: Session = Depends(get_db),
+):
     dp = ensure_dubbing_project(db, project_id)
-    segs = list(
-        db.scalars(select(DubbingSegment).where(DubbingSegment.dubbing_project_id == dp.id)).all()
+    target_mode = normalize_mode(payload.mode, dp.mode)
+    mode_states = list(
+        db.scalars(
+            select(DubbingSegmentState).where(
+                DubbingSegmentState.dubbing_project_id == dp.id,
+                DubbingSegmentState.mode == target_mode,
+            )
+        ).all()
     )
     dubbed_count = sum(
         1
-        for s in segs
+        for s in mode_states
         if s.generation_status in {"SYNCED", "COMPLETED", "CACHED"}
         and (
             (s.synced_audio_path and Path(s.synced_audio_path).is_file())
             or (s.audio_asset_path and Path(s.audio_asset_path).is_file())
         )
     )
+    mode_label = "1 giọng" if target_mode == "single_voice" else "Đa giọng"
     if dubbed_count == 0:
         raise HTTPException(
             status_code=400,
-            detail="Chưa có câu lồng tiếng nào được tạo. Hãy bấm 'Bắt đầu lồng tiếng' ở Bước 2 trước khi trộn.",
+            detail=f"Chưa có câu lồng tiếng nào ở chế độ {mode_label}. Hãy bấm 'Bắt đầu lồng tiếng' ở Bước 2 trước khi trộn.",
         )
 
     job = DubbingJob(
@@ -903,8 +1077,8 @@ def mix_project_dubbing(project_id: str, db: Session = Depends(get_db)):
         progress_percent=0.0,
         total_items=dubbed_count,
         completed_items=dubbed_count,
-        current_step_message=f"Đang hòa âm {dubbed_count} câu lồng tiếng với nhạc nền FFmpeg...",
-        options_json="{}",
+        current_step_message=f"Đang hòa âm {dubbed_count} câu lồng tiếng [{mode_label}] với nhạc nền FFmpeg...",
+        options_json=json.dumps({"mode": target_mode}, ensure_ascii=False),
     )
     db.add(job)
     db.flush()
@@ -915,28 +1089,68 @@ def mix_project_dubbing(project_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/projects/{project_id}/dubbing/mixed-audio")
-def stream_mixed_audio(project_id: str, db: Session = Depends(get_db)):
+def stream_mixed_audio(
+    project_id: str,
+    mode: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+):
     dp = db.scalar(select(DubbingProject).where(DubbingProject.project_id == project_id))
-    if not dp or not dp.mixed_audio_path:
+    if not dp:
         raise HTTPException(status_code=404, detail="Chưa có bản trộn audio lồng tiếng.")
+    target_mode = normalize_mode(mode, dp.mode)
+    mixed_p = get_mode_mixed_path(dp, target_mode)
+    if mixed_p is None:
+        mode_label = "1 giọng" if target_mode == "single_voice" else "Đa giọng"
+        raise HTTPException(status_code=404, detail=f"Chưa có bản trộn audio cho chế độ {mode_label}.")
     proj_paths = resolve_project_dubbing_paths(project_id)
-    resolved = Path(dp.mixed_audio_path).resolve()
+    resolved = mixed_p.resolve()
     if not resolved.is_relative_to(proj_paths["root"].resolve()) or not resolved.is_file():
         raise HTTPException(status_code=404, detail="File bản trộn audio không tồn tại.")
+    no_cache_headers = {"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"}
     if resolved.suffix.lower() == ".m4a":
-        return FileResponse(path=str(resolved), media_type="audio/mp4", filename=resolved.name)
-    if resolved.suffix.lower() == ".wav":
-        preview_m4a = resolved.with_suffix(".m4a")
-        try:
-            if not preview_m4a.is_file() or preview_m4a.stat().st_mtime < resolved.stat().st_mtime:
-                tmp_m4a = preview_m4a.with_suffix(".tmp.m4a")
-                export_dubbed_audio_file(resolved, tmp_m4a, fmt="m4a")
-                tmp_m4a.replace(preview_m4a)
-            if preview_m4a.is_file():
-                return FileResponse(path=str(preview_m4a), media_type="audio/mp4", filename=preview_m4a.name)
-        except Exception:
-            pass
-    return FileResponse(path=str(resolved), media_type="audio/wav", filename=resolved.name)
+        return FileResponse(path=str(resolved), media_type="audio/mp4", filename=resolved.name, headers=no_cache_headers)
+    return FileResponse(path=str(resolved), media_type="audio/wav", filename=resolved.name, headers=no_cache_headers)
+
+
+@router.delete("/projects/{project_id}/dubbing/mode-synced")
+def delete_mode_synced_audio(
+    project_id: str,
+    mode: Literal["single_voice", "multi_speaker"] = Query(...),
+    db: Session = Depends(get_db),
+):
+    dp = ensure_dubbing_project(db, project_id)
+    return clear_mode_synced_audio(db, dp, mode)
+
+
+@router.delete("/projects/{project_id}/dubbing/mode")
+def delete_mode_dubbing(
+    project_id: str,
+    mode: Literal["single_voice", "multi_speaker"] = Query(...),
+    db: Session = Depends(get_db),
+):
+    dp = ensure_dubbing_project(db, project_id)
+    active = db.scalar(
+        select(DubbingJob).where(
+            DubbingJob.project_id == project_id,
+            DubbingJob.state.in_(["PENDING", "RUNNING", "PROCESSING"]),
+        )
+    )
+    if active:
+        raise HTTPException(
+            status_code=409,
+            detail="Đang có tác vụ lồng tiếng chạy nền — vui lòng dừng hoặc hủy trước khi xóa bản lồng tiếng.",
+        )
+    res = reset_mode_dubbing(db, dp, mode)
+    mode_label = "1 giọng" if mode == "single_voice" else "Đa giọng"
+    add_processing_log(
+        "DUBBING",
+        f"Đã xóa sạch bản lồng tiếng [{mode_label}] ({res['removed_files']} file đồng bộ/trộn, {res['removed_cache_files']} file cache, giải phóng {res['freed_mb']} MB).",
+        "INFO",
+        project_id,
+        db=db,
+    )
+    db.commit()
+    return res
 
 
 @router.post("/projects/{project_id}/dubbing/export")
@@ -946,19 +1160,29 @@ def export_project_dubbing(
     db: Session = Depends(get_db),
 ):
     dp = ensure_dubbing_project(db, project_id)
-    if not dp.mixed_audio_path or not Path(dp.mixed_audio_path).is_file():
-        raise HTTPException(status_code=400, detail="Hãy trộn audio lồng tiếng (hoặc tạo xong giọng đọc) trước khi xuất.")
+    export_mode = normalize_mode(payload.mode)
+    mixed_p = get_mode_mixed_path(dp, export_mode)
+    mode_label = "1 giọng" if export_mode == "single_voice" else "Đa giọng"
+    if mixed_p is None or not mixed_p.is_file():
+        raise HTTPException(
+            status_code=400,
+            detail=f"Chưa có bản trộn audio cho chế độ {mode_label}. Hãy tạo giọng đọc và trộn bản {mode_label} trước khi xuất.",
+        )
 
     proj = db.get(Project, project_id)
     media = db.scalar(select(MediaFile).where(MediaFile.project_id == project_id))
     proj_paths = resolve_project_dubbing_paths(project_id)
 
-    base_stem = sanitize_filename(payload.output_filename or f"{proj.name if proj else 'vietdub'}_dubbed", fallback="vietdub_dubbed")
-    stem = Path(base_stem).stem or "vietdub_dubbed"
+    mode_suffix = "single" if export_mode == "single_voice" else "multi"
+    base_stem = sanitize_filename(
+        payload.output_filename or f"{proj.name if proj else 'vietdub'}_dubbed_{mode_suffix}",
+        fallback=f"vietdub_dubbed_{mode_suffix}",
+    )
+    stem = Path(base_stem).stem or f"vietdub_dubbed_{mode_suffix}"
     ext = payload.format.lower()
     out_file = resolve_safe_path(proj_paths["exports"], f"{stem}.{ext}")
 
-    mixed_wav = Path(dp.mixed_audio_path)
+    mixed_wav = mixed_p
     temp_sub: Optional[Path] = None
     try:
         if ext == "mp4":
@@ -1116,24 +1340,31 @@ def cancel_dubbing_job(job_id: str):
 
 
 @router.get("/dubbing/jobs/{job_id}/events")
-async def dubbing_job_events(job_id: str, request: Request, db: Session = Depends(get_db)):
-    job = db.get(DubbingJob, job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ lồng tiếng.")
+async def dubbing_job_events(job_id: str, request: Request):
+    from app.database import session_scope
 
-    initial_payload = serialize_dubbing_job(job)
+    with session_scope() as db:
+        job = db.get(DubbingJob, job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ lồng tiếng.")
+        initial_payload = serialize_dubbing_job(job)
+
     loop = asyncio.get_running_loop()
     queue = job_event_bus.subscribe(job_id, loop)
 
     async def event_generator():
         try:
             yield {"event": "dubbing_snapshot", "data": format_sse_data(initial_payload)}
+            if initial_payload.get("state") in {"COMPLETED", "FAILED", "CANCELLED"}:
+                return
             while True:
                 if await request.is_disconnected():
                     break
                 try:
                     item = await asyncio.wait_for(queue.get(), timeout=15.0)
                     yield {"event": item.get("event", "dubbing_progress"), "data": format_sse_data(item)}
+                    if isinstance(item, dict) and item.get("state") in {"COMPLETED", "FAILED", "CANCELLED"}:
+                        break
                 except asyncio.TimeoutError:
                     yield {"event": "ping", "data": "{}"}
         finally:
