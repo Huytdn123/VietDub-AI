@@ -229,13 +229,11 @@ def _ensure_column_migrations(engine: Engine) -> None:
         if "provider_settings" in tbls:
             # One-time voice library curation (25 -> 10 balanced voices); users can still restore any hidden voice.
             row = conn.exec_driver_sql(
-                "SELECT value_json FROM provider_settings WHERE key = 'app_settings'"
+                "SELECT value_json FROM provider_settings WHERE key = 'app_config'"
             ).fetchone()
             if row and row[0]:
                 try:
                     import json as _json
-
-                    from app.providers.tts.voice_registry import DEFAULT_DISABLED_VIENEU_VOICE_IDS
 
                     cfg_obj = _json.loads(row[0])
                     if isinstance(cfg_obj, dict):
@@ -243,16 +241,13 @@ def _ensure_column_migrations(engine: Engine) -> None:
                         if not isinstance(local_tts, dict):
                             local_tts = {}
                             cfg_obj["local_tts"] = local_tts
-                        if not local_tts.get("voice_curation_v1"):
-                            existing_disabled = [str(x) for x in (local_tts.get("disabled_voice_ids") or []) if x]
-                            merged_disabled = list(existing_disabled)
-                            for vid in DEFAULT_DISABLED_VIENEU_VOICE_IDS:
-                                if vid not in merged_disabled:
-                                    merged_disabled.append(vid)
-                            local_tts["disabled_voice_ids"] = merged_disabled
+                        if not local_tts.get("voice_restore_all_25_v1"):
+                            # Restore all 25 preset voices for multi-speaker dubbing (no voices hidden by default).
+                            local_tts["disabled_voice_ids"] = []
                             local_tts["voice_curation_v1"] = True
+                            local_tts["voice_restore_all_25_v1"] = True
                             conn.exec_driver_sql(
-                                "UPDATE provider_settings SET value_json = :vj WHERE key = 'app_settings'",
+                                "UPDATE provider_settings SET value_json = :vj WHERE key = 'app_config'",
                                 {"vj": _json.dumps(cfg_obj, ensure_ascii=False)},
                             )
                 except Exception:
@@ -359,6 +354,157 @@ def _ensure_column_migrations(engine: Engine) -> None:
                 WHERE lower(provider) = 'gemini' OR lower(model_id) LIKE '%gemini%'
                 """
             )
+        # Audio-only Speaker Diarization v3 migrations (immutable speaker_uuid, voice overrides, embedding bank)
+        if "dubbing_speakers" in tbls:
+            ds_cols2 = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(dubbing_speakers)").fetchall()}
+            speaker_new_cols = [
+                ("speaker_uuid", "VARCHAR(36)"),
+                ("status", "VARCHAR(24) NOT NULL DEFAULT 'auto_accepted'"),
+                ("confidence", "FLOAT"),
+                ("turn_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("total_speech_seconds", "FLOAT NOT NULL DEFAULT 0.0"),
+                ("embedding_cohesion", "FLOAT"),
+                ("f0_median_hz", "FLOAT"),
+                ("pitch_band", "VARCHAR(16) NOT NULL DEFAULT 'unknown'"),
+                ("vocal_group", "VARCHAR(24) NOT NULL DEFAULT 'uncertain'"),
+                ("vocal_group_confidence", "FLOAT NOT NULL DEFAULT 0.0"),
+                ("is_auto_detected", "BOOLEAN NOT NULL DEFAULT 0"),
+                ("merged_into_uuid", "VARCHAR(36)"),
+            ]
+            for cname, ctype in speaker_new_cols:
+                if cname not in ds_cols2:
+                    conn.exec_driver_sql(f"ALTER TABLE dubbing_speakers ADD COLUMN {cname} {ctype}")
+            # Backfill immutable UUIDs for existing speaker rows safely
+            import uuid as _uuid
+            null_rows = conn.exec_driver_sql(
+                "SELECT id FROM dubbing_speakers WHERE speaker_uuid IS NULL OR speaker_uuid = ''"
+            ).fetchall()
+            for (rid,) in null_rows:
+                conn.exec_driver_sql(
+                    "UPDATE dubbing_speakers SET speaker_uuid = :u WHERE id = :rid",
+                    {"u": str(_uuid.uuid4()), "rid": rid},
+                )
+            conn.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_dubbing_speakers_uuid ON dubbing_speakers(speaker_uuid)"
+            )
+        if "dubbing_segments" in tbls:
+            dseg_cols2 = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(dubbing_segments)").fetchall()}
+            seg_new_cols = [
+                ("speaker_uuid", "VARCHAR(36)"),
+                ("voice_override_id", "VARCHAR(64)"),
+                ("diarization_confidence", "FLOAT"),
+                ("diarization_status", "VARCHAR(24) NOT NULL DEFAULT 'unassigned'"),
+                ("diarization_turn_id", "VARCHAR(36)"),
+                ("multi_speaker_overlap", "BOOLEAN NOT NULL DEFAULT 0"),
+            ]
+            for cname, ctype in seg_new_cols:
+                if cname not in dseg_cols2:
+                    conn.exec_driver_sql(f"ALTER TABLE dubbing_segments ADD COLUMN {cname} {ctype}")
+            conn.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_dubbing_segments_speaker_uuid ON dubbing_segments(speaker_uuid)"
+            )
+        if "dubbing_projects" in tbls:
+            dp_cols2 = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(dubbing_projects)").fetchall()}
+            for cname, ctype in [
+                ("mixed_single_audio_path", "TEXT"),
+                ("mixed_multi_audio_path", "TEXT"),
+                ("single_updated_at", "DATETIME"),
+                ("multi_updated_at", "DATETIME"),
+            ]:
+                if cname not in dp_cols2:
+                    conn.exec_driver_sql(f"ALTER TABLE dubbing_projects ADD COLUMN {cname} {ctype}")
+            import shutil as _shutil
+            from pathlib import Path as _Path
+            legacy_dps = conn.exec_driver_sql(
+                "SELECT id, project_id, mixed_audio_path, mixed_single_audio_path FROM dubbing_projects"
+            ).fetchall()
+            for dp_id, _proj_id, raw_mix, raw_single in legacy_dps:
+                if raw_mix and not raw_single:
+                    src_p = _Path(raw_mix)
+                    if src_p.is_file():
+                        single_p = src_p.parent / "mixed_single.m4a"
+                        if not single_p.is_file():
+                            try:
+                                _shutil.copy2(src_p, single_p)
+                            except Exception:
+                                single_p = src_p
+                        conn.exec_driver_sql(
+                            "UPDATE dubbing_projects SET mixed_single_audio_path = :p WHERE id = :id",
+                            {"p": str(single_p), "id": dp_id},
+                        )
+        if "dubbing_speakers" in tbls:
+            ds_cols3 = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(dubbing_speakers)").fetchall()}
+            for cname, ctype in [
+                ("voice_locked", "BOOLEAN NOT NULL DEFAULT 0"),
+                ("recommended_voice_id", "VARCHAR(64)"),
+                ("recommendation_confidence", "FLOAT"),
+                ("recommendation_reason_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("recommendation_alternatives_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("acoustic_profile_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ]:
+                if cname not in ds_cols3:
+                    conn.exec_driver_sql(f"ALTER TABLE dubbing_speakers ADD COLUMN {cname} {ctype}")
+        if "dubbing_segment_states" in tbls and "dubbing_segments" in tbls:
+            existing_cnt = conn.exec_driver_sql(
+                "SELECT COUNT(*) FROM dubbing_segment_states"
+            ).fetchone()[0]
+            if existing_cnt == 0:
+                import uuid as _uuid
+                legacy_rows = conn.exec_driver_sql(
+                    """
+                    SELECT d.id, p.project_id, d.dubbing_project_id, d.subtitle_segment_id,
+                           d.voice_id, d.style, d.provider, d.model_id, d.cache_key,
+                           d.audio_asset_path, d.synced_audio_path, d.audio_duration_ms,
+                           d.effective_start_ms, d.effective_end_ms, d.playback_rate,
+                           d.volume, d.offset_ms, d.generation_status, d.sync_warning,
+                           d.error_message, d.rate_locked, d.updated_at
+                    FROM dubbing_segments d
+                    JOIN dubbing_projects p ON p.id = d.dubbing_project_id
+                    """
+                ).fetchall()
+                for lr in legacy_rows:
+                    conn.exec_driver_sql(
+                        """
+                        INSERT OR IGNORE INTO dubbing_segment_states (
+                            id, dubbing_project_id, project_id, dubbing_segment_id, subtitle_segment_id,
+                            mode, voice_id, style, provider, model_id, cache_key,
+                            audio_asset_path, synced_audio_path, audio_duration_ms,
+                            effective_start_ms, effective_end_ms, playback_rate,
+                            volume, offset_ms, generation_status, sync_warning,
+                            error_message, rate_locked, updated_at
+                        ) VALUES (
+                            :id, :dpid, :pid, :dsid, :ssid,
+                            'single_voice', :vid, :sty, :prov, :mid, :ck,
+                            :aap, :sap, :adms, :esms, :eems, :pr,
+                            :vol, :oms, :gst, :sw, :em, :rl, :uat
+                        )
+                        """,
+                        {
+                            "id": str(_uuid.uuid4()),
+                            "dpid": lr[2],
+                            "pid": lr[1],
+                            "dsid": lr[0],
+                            "ssid": lr[3],
+                            "vid": lr[4] or "Hải Đăng",
+                            "sty": lr[5] or "neutral",
+                            "prov": lr[6] or "vieneu",
+                            "mid": lr[7] or "v3-turbo-int8",
+                            "ck": lr[8],
+                            "aap": lr[9],
+                            "sap": lr[10],
+                            "adms": lr[11],
+                            "esms": lr[12],
+                            "eems": lr[13],
+                            "pr": float(lr[14] or 1.0),
+                            "vol": float(lr[15] or 1.0),
+                            "oms": int(lr[16] or 0),
+                            "gst": lr[17] or "PENDING",
+                            "sw": lr[18],
+                            "em": lr[19],
+                            "rl": 1 if lr[20] else 0,
+                            "uat": lr[21],
+                        },
+                    )
         if "subtitle_segments" in tbls:
             conn.exec_driver_sql(
                 "CREATE INDEX IF NOT EXISTS ix_subtitle_segments_track_idx ON subtitle_segments(track_id, segment_index)"

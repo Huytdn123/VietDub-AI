@@ -10,9 +10,10 @@ from app.config import get_settings
 from app.database import close_database_cleanly, init_db, session_scope
 from app.pipeline.dubbing_worker import dubbing_job_manager
 from app.pipeline.export_worker import export_job_manager
+from app.pipeline.speaker_worker import speaker_job_manager
 from app.pipeline.worker import job_manager, ocr_preview_manager
 from app.providers.tts.local_tts_manager import local_tts_manager
-from app.routers import dubbing, health, jobs, projects, providers, reviews, subtitles
+from app.routers import dubbing, health, jobs, projects, providers, reviews, speakers, subtitles
 from app.services.cleanup_service import purge_orphaned_project_storage
 
 logging.basicConfig(
@@ -31,6 +32,7 @@ def shutdown_background_services(timeout_sec: float = 5.0) -> dict[str, object]:
     results["ocr_preview_drained"] = ocr_preview_manager.shutdown(timeout_sec=timeout_sec)
     results["job_manager_drained"] = job_manager.shutdown(timeout_sec=timeout_sec)
     results["export_manager_drained"] = export_job_manager.shutdown(timeout_sec=timeout_sec)
+    results["speaker_manager_drained"] = speaker_job_manager.shutdown(timeout_sec=timeout_sec)
     results["dubbing_manager_drained"] = dubbing_job_manager.shutdown(timeout_sec=timeout_sec)
 
     # Stop the external Local TTS subprocess after dubbing workers exit.
@@ -56,10 +58,12 @@ async def lifespan(_app: FastAPI):
     ocr_preview_manager.ensure_ready()
     job_manager.ensure_ready()
     export_job_manager.ensure_ready()
+    speaker_job_manager.ensure_ready()
     dubbing_job_manager.ensure_ready()
     local_tts_manager.register_heavy_export_checker(export_job_manager.has_active_exports)
     job_manager.recover_interrupted_jobs()
     export_job_manager.recover_interrupted_jobs()
+    speaker_job_manager.recover_interrupted_jobs()
     dubbing_job_manager.recover_interrupted_jobs()
     with session_scope() as db:
         purge_orphaned_project_storage(db, settings=settings)
@@ -93,6 +97,7 @@ def create_app() -> FastAPI:
     app.include_router(reviews.router)
     app.include_router(providers.router)
     app.include_router(dubbing.router)
+    app.include_router(speakers.router)
 
     return app
 

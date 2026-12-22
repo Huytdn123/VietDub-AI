@@ -100,6 +100,10 @@ class Settings(BaseSettings):
         return self.resolved_storage_dir / "tts_models" / "hf_cache"
 
     @property
+    def speaker_models_dir(self) -> Path:
+        return self.resolved_storage_dir / "speaker_models"
+
+    @property
     def tts_venv_dir(self) -> Path:
         return (REPO_ROOT / "backend" / ".venv_tts").resolve()
 
@@ -119,6 +123,7 @@ class Settings(BaseSettings):
             self.temp_dir,
             self.dubbing_dir,
             self.tts_models_cache_dir,
+            self.speaker_models_dir,
         ):
             d.mkdir(parents=True, exist_ok=True)
 

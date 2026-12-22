@@ -17,6 +17,78 @@ from app.providers.tts.audio_result import TTSVoiceProfile
 from app.security.validators import ValidationError, resolve_safe_path, sanitize_filename
 
 ALLOWED_REF_AUDIO_EXTENSIONS = {".wav", ".mp3", ".m4a", ".flac", ".ogg"}
+VALID_AGE_GROUPS = {"child", "young", "middle_aged", "elderly", "unknown"}
+VALID_GENDERS = {"male", "female", "neutral", "unknown"}
+VALID_VOICE_TONES = {"low", "medium", "high", "bright", "husky", "warm"}
+VALID_VOICE_STYLES = {
+    "natural",
+    "narration",
+    "storytelling",
+    "authoritative",
+    "gentle",
+    "humorous",
+    "expressive",
+}
+
+
+def _infer_preset_metadata(v: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize rich metadata WITHOUT inventing age_group or forcing fake accents."""
+    desc = str(v.get("description") or "")
+    desc_low = desc.lower()
+    raw_gender = str(v.get("gender") or "").strip().lower()
+    if raw_gender not in VALID_GENDERS:
+        if desc_low.startswith("nam ") or "· nam ·" in f"· {desc_low}":
+            raw_gender = "male"
+        elif desc_low.startswith("nữ ") or "· nữ ·" in f"· {desc_low}":
+            raw_gender = "female"
+        else:
+            raw_gender = "unknown"
+
+    # Accent is informational only (NEVER used for ranking).
+    accent_val = str(v.get("accent") or "").strip() or None
+    if not accent_val:
+        parts = [p.strip() for p in desc.split("·")]
+        for p in parts:
+            if p in {"Bắc", "Trung", "Nam"}:
+                accent_val = p
+                break
+
+    style_tag = str(v.get("style_tag") or "").strip().lower()
+    styles: List[str] = []
+    if style_tag == "doc_truyen" or "kể chuyện" in desc_low or "đọc truyện" in desc_low:
+        styles.extend(["storytelling", "narration"])
+    elif style_tag == "tin_tuc" or "tin tức" in desc_low:
+        styles.append("authoritative")
+    if "tự nhiên" in desc_low or not styles:
+        styles.append("natural")
+    if "ấm" in desc_low or "nhẹ" in desc_low:
+        styles.append("gentle")
+    if "biểu cảm" in desc_low or "bựa" in str(v.get("display_name") or "").lower():
+        styles.append("humorous")
+    # Deduplicate preserving order
+    styles = [s for i, s in enumerate(styles) if s in VALID_VOICE_STYLES and s not in styles[:i]]
+
+    tones: List[str] = []
+    if "trầm" in desc_low:
+        tones.append("low")
+    if "sáng" in desc_low:
+        tones.append("bright")
+    if "khàn" in desc_low:
+        tones.append("husky")
+    if "ấm" in desc_low:
+        tones.append("warm")
+    if not tones and raw_gender == "male":
+        tones.append("low")
+    elif not tones and raw_gender == "female":
+        tones.append("medium")
+
+    return {
+        "gender": raw_gender,
+        "accent": accent_val,
+        "age_group": "unknown",  # NEVER fabricate age_group for presets lacking official age metadata
+        "voice_tone": tones,
+        "style": styles or ["natural"],
+    }
 
 # Curated balanced default preset set (10/25 VieNeu v3 Turbo voices):
 # 5 male / 5 female · 4 Bắc / 2 Trung / 4 Nam · Tự nhiên / Kể chuyện / Tin tức.
@@ -33,24 +105,8 @@ CURATED_VIENEU_VOICE_IDS = (
     "Thục Đoan",
 )
 
-# Remaining 15 preset voices are hidden by default (can be restored via "Xem giọng đã ẩn").
-DEFAULT_DISABLED_VIENEU_VOICE_IDS = (
-    "Adam bựa",
-    "Thiền Tâm Đức",
-    "Ngọc Huyền",
-    "Minh Đức",
-    "Phạm Tuyên",
-    "Xuân Vĩnh",
-    "Thanh Bình",
-    "Ngọc Linh",
-    "Đoan Trang",
-    "Mỹ Duyên",
-    "Quỳnh Anh",
-    "Đức Trí",
-    "Kim Thanh",
-    "Adam",
-    "Quốc Tuấn",
-)
+# All 25 preset voices are enabled by default for multi-speaker dubbing.
+DEFAULT_DISABLED_VIENEU_VOICE_IDS: tuple[str, ...] = ()
 
 
 def resolve_project_dubbing_paths(project_id: str) -> Dict[str, Path]:
@@ -177,6 +233,7 @@ def list_all_voices(
     local_cfg = app_cfg.get("local_tts") or {}
     disabled_set = {str(x) for x in (local_cfg.get("disabled_voice_ids") or []) if x}
     custom_descs = local_cfg.get("voice_descriptions") or {}
+    custom_meta_map = local_cfg.get("voice_metadata") or {}
 
     voices: List[Dict[str, Any]] = []
     warnings: List[str] = []
@@ -246,8 +303,40 @@ def list_all_voices(
         is_disabled = vid in disabled_set
         if is_disabled and not include_disabled:
             continue
-        if vid in custom_descs and str(custom_descs[vid]).strip():
-            v["description"] = str(custom_descs[vid]).strip()
+        is_custom = str(v.get("voice_type") or "").upper() == "CLONED"
+        inferred = _infer_preset_metadata(v)
+        stored_meta = v.get("metadata") if isinstance(v.get("metadata"), dict) else {}
+        override = custom_meta_map.get(vid) if isinstance(custom_meta_map.get(vid), dict) else {}
+
+        eff_gender = str(override.get("gender") or stored_meta.get("gender") or inferred["gender"] or "unknown").lower()
+        if eff_gender not in VALID_GENDERS:
+            eff_gender = "unknown"
+        eff_age = str(override.get("age_group") or stored_meta.get("age_group") or inferred["age_group"] or "unknown").lower()
+        if eff_age not in VALID_AGE_GROUPS:
+            eff_age = "unknown"
+        raw_tones = override.get("voice_tone") if isinstance(override.get("voice_tone"), list) else (
+            stored_meta.get("voice_tone") if isinstance(stored_meta.get("voice_tone"), list) else inferred["voice_tone"]
+        )
+        raw_styles = override.get("style") if isinstance(override.get("style"), list) else (
+            stored_meta.get("style") if isinstance(stored_meta.get("style"), list) else inferred["style"]
+        )
+        eff_tones = [str(t).strip().lower() for t in raw_tones if str(t).strip().lower() in VALID_VOICE_TONES]
+        eff_styles = [str(s).strip().lower() for s in raw_styles if str(s).strip().lower() in VALID_VOICE_STYLES]
+        eff_desc = str(
+            override.get("description")
+            or (custom_descs.get(vid) if str(custom_descs.get(vid) or "").strip() else "")
+            or v.get("description")
+            or ""
+        ).strip()
+
+        v["source"] = "clone" if is_custom else f"{v.get('provider_id') or 'vieneu'}_preset"
+        v["is_custom"] = is_custom
+        v["gender"] = eff_gender
+        v["age_group"] = eff_age
+        v["voice_tone"] = eff_tones
+        v["style"] = eff_styles
+        v["accent"] = v.get("accent") or inferred["accent"]
+        v["description"] = eff_desc
         v["is_disabled"] = is_disabled
         final_voices.append(v)
 
@@ -313,37 +402,89 @@ def update_voice_metadata(
     description: Optional[str] = None,
     gender: Optional[str] = None,
     accent: Optional[str] = None,
+    age_group: Optional[str] = None,
+    voice_tone: Optional[List[str]] = None,
+    style: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Update custom voice description/traits so AI mapping understands the voice better."""
+    """Update voice metadata (presets stored in app_config, clones in TTSVoice)."""
     from app.services.settings_service import get_app_config, update_app_config
+
+    clean_gender: Optional[str] = None
+    if gender is not None:
+        g = gender.strip().lower()
+        clean_gender = g if g in VALID_GENDERS else "unknown"
+
+    clean_age: Optional[str] = None
+    if age_group is not None:
+        a = age_group.strip().lower()
+        clean_age = a if a in VALID_AGE_GROUPS else "unknown"
+
+    clean_tones: Optional[List[str]] = None
+    if voice_tone is not None:
+        clean_tones = [str(t).strip().lower() for t in voice_tone if str(t).strip().lower() in VALID_VOICE_TONES]
+
+    clean_styles: Optional[List[str]] = None
+    if style is not None:
+        clean_styles = [str(s).strip().lower() for s in style if str(s).strip().lower() in VALID_VOICE_STYLES]
 
     row = db.scalar(select(TTSVoice).where(TTSVoice.voice_id == voice_id))
     if row:
-        if gender is not None:
-            row.gender = gender.strip() or None
+        if clean_gender is not None:
+            row.gender = clean_gender
         if accent is not None:
             row.accent = accent.strip() or None
+        try:
+            meta = json.loads(row.metadata_json or "{}")
+        except Exception:
+            meta = {}
         if description is not None:
-            try:
-                meta = json.loads(row.metadata_json or "{}")
-            except Exception:
-                meta = {}
             meta["description"] = description.strip()
-            row.metadata_json = json.dumps(meta, ensure_ascii=False)
+        if clean_gender is not None:
+            meta["gender"] = clean_gender
+        if clean_age is not None:
+            meta["age_group"] = clean_age
+        if clean_tones is not None:
+            meta["voice_tone"] = clean_tones
+        if clean_styles is not None:
+            meta["style"] = clean_styles
+        row.metadata_json = json.dumps(meta, ensure_ascii=False)
         db.flush()
 
+    cfg = get_app_config(db)
+    local_cfg = dict(cfg.get("local_tts") or {})
+    meta_map = dict(local_cfg.get("voice_metadata") or {})
+    entry = dict(meta_map.get(voice_id) or {})
     if description is not None:
-        cfg = get_app_config(db)
-        local_cfg = dict(cfg.get("local_tts") or {})
         descs = dict(local_cfg.get("voice_descriptions") or {})
         if description.strip():
             descs[voice_id] = description.strip()
+            entry["description"] = description.strip()
         else:
             descs.pop(voice_id, None)
+            entry.pop("description", None)
         local_cfg["voice_descriptions"] = descs
-        update_app_config(db, {"local_tts": local_cfg})
+    if clean_gender is not None:
+        entry["gender"] = clean_gender
+    if clean_age is not None:
+        entry["age_group"] = clean_age
+    if clean_tones is not None:
+        entry["voice_tone"] = clean_tones
+    if clean_styles is not None:
+        entry["style"] = clean_styles
+    if entry:
+        meta_map[voice_id] = entry
+        local_cfg["voice_metadata"] = meta_map
+    update_app_config(db, {"local_tts": local_cfg})
 
-    return {"ok": True, "voice_id": voice_id, "description": description or ""}
+    return {
+        "ok": True,
+        "voice_id": voice_id,
+        "description": description if description is not None else entry.get("description", ""),
+        "gender": clean_gender or entry.get("gender"),
+        "age_group": clean_age or entry.get("age_group"),
+        "voice_tone": clean_tones if clean_tones is not None else entry.get("voice_tone", []),
+        "style": clean_styles if clean_styles is not None else entry.get("style", []),
+    }
 
 
 def _static_curated_presets(engine_id: str) -> List[TTSVoiceProfile]:
@@ -483,10 +624,22 @@ def create_cloned_voice(
     }
 
 
-def delete_cloned_voice(db: Session, voice_id: str) -> Dict[str, Any]:
+def delete_cloned_voice(db: Session, voice_id: str, *, force: bool = False) -> Dict[str, Any]:
+    from app.services.dubbing_mode_service import get_voice_usage_report
+
     row = db.scalar(select(TTSVoice).where(TTSVoice.voice_id == voice_id))
     if not row:
         raise ValidationError("Không tìm thấy giọng clone để xóa (giọng dựng sẵn không thể xóa).")
+
+    usage = get_voice_usage_report(db, voice_id)
+    if usage["in_use"] and not force:
+        return {
+            "deleted": False,
+            "requires_confirmation": True,
+            "voice_id": voice_id,
+            "usage": usage,
+            "message": f"Giọng clone '{row.display_name}' đang được sử dụng ở {usage['usage_count']} vị trí. Vui lòng chọn giọng thay thế hoặc xác nhận xóa cưỡng bức.",
+        }
 
     settings = get_settings()
     dubbing_root = settings.dubbing_dir.resolve()
@@ -510,7 +663,7 @@ def delete_cloned_voice(db: Session, voice_id: str) -> Dict[str, Any]:
 
     db.execute(delete(TTSVoice).where(TTSVoice.id == row.id))
     db.flush()
-    return {"deleted": True, "voice_id": voice_id, "reassigned_speakers": len(speakers)}
+    return {"deleted": True, "voice_id": voice_id, "reassigned_speakers": len(speakers), "usage": usage}
 
 
 def resolve_voice_execution_params(
