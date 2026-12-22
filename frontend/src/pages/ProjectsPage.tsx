@@ -21,6 +21,8 @@ import {
   detectedCaseLabelVi,
   formatDurationHuman,
   formatElapsedSeconds,
+  getActiveProjectIdSession,
+  setActiveProjectIdSession,
   parseApiTimestampMs,
   formatRelativeDate,
   jobStateLabelVi,
@@ -42,7 +44,9 @@ const ACTIVE_STATES = new Set([
 export function ProjectsPage() {
   const qc = useQueryClient()
   const [searchParams, setSearchParams] = useSearchParams()
-  const selectedId = searchParams.get('id') || ''
+  const querySelectedId = searchParams.get('id') || ''
+  const sessionSelectedId = getActiveProjectIdSession()
+  const selectedId = querySelectedId || sessionSelectedId
 
   const { data: projects = [], isLoading } = useQuery({
     queryKey: ['projects'],
@@ -52,6 +56,12 @@ export function ProjectsPage() {
 
   const selectedProject: ProjectSummary | undefined =
     projects.find((p) => p.id === selectedId) || projects[0]
+
+  useEffect(() => {
+    if (selectedProject?.id) {
+      setActiveProjectIdSession(selectedProject.id)
+    }
+  }, [selectedProject?.id])
 
   const [sseJob, setSseJob] = useState<Partial<Job> | null>(null)
   const [deleteNotice, setDeleteNotice] = useState<string | null>(null)

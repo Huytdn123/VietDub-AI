@@ -718,15 +718,31 @@ export const api = {
     apiFetch<any>('/api/dubbing/voices/preview', { method: 'POST', body: JSON.stringify(body) }),
   cloneDubbingVoice: (form: FormData) =>
     apiFetch<{ ok: boolean; voice: TTSVoiceProfile }>('/api/dubbing/voices/clone', { method: 'POST', body: form }),
-  deleteDubbingVoice: (voiceId: string) =>
-    apiFetch<{ deleted: boolean; voice_id: string }>(`/api/dubbing/voices/${encodeURIComponent(voiceId)}`, {
-      method: 'DELETE',
-    }),
+  deleteDubbingVoice: (voiceId: string, force = false) =>
+    apiFetch<{ deleted: boolean; voice_id: string; requires_confirmation?: boolean; usage?: any; message?: string }>(
+      `/api/dubbing/voices/${encodeURIComponent(voiceId)}${force ? '?force=true' : ''}`,
+      { method: 'DELETE' }
+    ),
   updateDubbingVoiceMetadata: (
     voiceId: string,
-    body: { description?: string; gender?: string; accent?: string }
+    body: {
+      description?: string
+      gender?: string
+      accent?: string
+      age_group?: string
+      voice_tone?: string[]
+      style?: string[]
+    }
   ) =>
-    apiFetch<{ ok: boolean; voice_id: string; description: string }>(
+    apiFetch<{
+      ok: boolean
+      voice_id: string
+      description: string
+      gender?: string
+      age_group?: string
+      voice_tone?: string[]
+      style?: string[]
+    }>(
       `/api/dubbing/voices/${encodeURIComponent(voiceId)}/metadata`,
       { method: 'PUT', body: JSON.stringify(body) }
     ),
@@ -746,21 +762,30 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  getProjectDubbingSummary: (projectId: string) =>
+  getProjectDubbingSummary: (projectId: string, mode?: 'single_voice' | 'multi_speaker') =>
     apiFetch<{
       exists: boolean
+      mode?: string
       has_any_dubbed_audio: boolean
       mixed_audio_available: boolean
+      mixed_single_audio_available?: boolean
+      mixed_multi_audio_available?: boolean
       source_mode: string
       counts: { total: number; completed: number; cached: number; pending: number; failed: number }
       dubbed_subtitle_segment_ids?: string[]
-    }>(`/api/projects/${projectId}/dubbing/summary`),
-  getProjectDubbing: (projectId: string, trackId?: string) =>
+    }>(`/api/projects/${projectId}/dubbing/summary${mode ? `?mode=${encodeURIComponent(mode)}` : ''}`),
+  getProjectDubbing: (projectId: string, trackId?: string, mode?: 'single_voice' | 'multi_speaker') => {
+    const qs = new URLSearchParams()
+    if (trackId) qs.set('track_id', trackId)
+    if (mode) qs.set('mode', mode)
+    const qstr = qs.toString()
+    return apiFetch<DubbingProjectState>(`/api/projects/${projectId}/dubbing${qstr ? `?${qstr}` : ''}`)
+  },
+  syncProjectDubbing: (projectId: string, mode?: 'single_voice' | 'multi_speaker') =>
     apiFetch<DubbingProjectState>(
-      `/api/projects/${projectId}/dubbing${trackId ? `?track_id=${encodeURIComponent(trackId)}` : ''}`
+      `/api/projects/${projectId}/dubbing/sync${mode ? `?mode=${encodeURIComponent(mode)}` : ''}`,
+      { method: 'POST' }
     ),
-  syncProjectDubbing: (projectId: string) =>
-    apiFetch<DubbingProjectState>(`/api/projects/${projectId}/dubbing/sync`, { method: 'POST' }),
   aiSmartMapDubbingVoices: (
     projectId: string,
     body?: { separate_speakers?: boolean; force_refresh?: boolean }
@@ -803,19 +828,40 @@ export const api = {
     }),
   generateProjectDubbing: (
     projectId: string,
-    body?: { segment_ids?: string[]; speaker_key?: string; force_regenerate?: boolean }
+    body?: { mode?: 'single_voice' | 'multi_speaker'; segment_ids?: string[]; speaker_key?: string; force_regenerate?: boolean }
   ) =>
     apiFetch<DubbingJob>(`/api/projects/${projectId}/dubbing/generate`, {
       method: 'POST',
       body: JSON.stringify(body || {}),
     }),
-  retryDubbingSegment: (projectId: string, segmentId: string) =>
-    apiFetch<DubbingJob>(`/api/projects/${projectId}/dubbing/segments/${segmentId}/retry`, { method: 'POST' }),
-  mixProjectDubbing: (projectId: string) =>
-    apiFetch<DubbingJob>(`/api/projects/${projectId}/dubbing/mix`, { method: 'POST' }),
+  retryDubbingSegment: (projectId: string, segmentId: string, mode?: 'single_voice' | 'multi_speaker') =>
+    apiFetch<DubbingJob>(
+      `/api/projects/${projectId}/dubbing/segments/${segmentId}/retry${mode ? `?mode=${encodeURIComponent(mode)}` : ''}`,
+      { method: 'POST' }
+    ),
+  mixProjectDubbing: (projectId: string, mode?: 'single_voice' | 'multi_speaker') =>
+    apiFetch<DubbingJob>(`/api/projects/${projectId}/dubbing/mix`, {
+      method: 'POST',
+      body: JSON.stringify(mode ? { mode } : {}),
+    }),
+  clearModeSyncedAudio: (projectId: string, mode: 'single_voice' | 'multi_speaker') =>
+    apiFetch<{ cleared: boolean; mode: string; removed_files: number; freed_mb: number; shared_cache_preserved: boolean }>(
+      `/api/projects/${projectId}/dubbing/mode-synced?mode=${encodeURIComponent(mode)}`,
+      { method: 'DELETE' }
+    ),
+  resetModeDubbing: (projectId: string, mode: 'single_voice' | 'multi_speaker') =>
+    apiFetch<{
+      reset: boolean
+      mode: string
+      removed_files: number
+      removed_cache_files: number
+      preserved_shared_cache: number
+      freed_mb: number
+    }>(`/api/projects/${projectId}/dubbing/mode?mode=${encodeURIComponent(mode)}`, { method: 'DELETE' }),
   exportProjectDubbing: (
     projectId: string,
     body: {
+      mode: 'single_voice' | 'multi_speaker'
       format: 'mp4' | 'wav' | 'm4a' | 'mp3'
       output_filename?: string
       keep_original_audio_track?: boolean
@@ -834,13 +880,100 @@ export const api = {
   pauseDubbingJob: (jobId: string) => apiFetch<DubbingJob>(`/api/dubbing/jobs/${jobId}/pause`, { method: 'POST' }),
   resumeDubbingJob: (jobId: string) => apiFetch<DubbingJob>(`/api/dubbing/jobs/${jobId}/resume`, { method: 'POST' }),
   cancelDubbingJob: (jobId: string) => apiFetch<DubbingJob>(`/api/dubbing/jobs/${jobId}/cancel`, { method: 'POST' }),
+  // Audio-only Speaker Diarization APIs
+  getSpeakerModelsStatus: () => apiFetch<any>('/api/speakers/models/status'),
+  downloadSpeakerModels: (force = false) =>
+    apiFetch<{ ok: boolean; downloaded: string[]; skipped: string[]; models: any }>('/api/speakers/models/download', {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    }),
+  getProjectSpeakers: (projectId: string) =>
+    apiFetch<SpeakerStatePayload>(`/api/projects/${projectId}/speakers`),
+  analyzeProjectSpeakers: (
+    projectId: string,
+    body?: { cluster_threshold?: number; auto_assign_voices?: boolean; audio_stream_index?: number; fresh_reset?: boolean }
+  ) =>
+    apiFetch<SpeakerJob>(`/api/projects/${projectId}/speakers/analyze`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+  cancelSpeakerJob: (jobId: string) =>
+    apiFetch<SpeakerJob>(`/api/speakers/jobs/${jobId}/cancel`, { method: 'POST' }),
+  renameSpeaker: (projectId: string, speakerUuid: string, displayName: string) =>
+    apiFetch<SpeakerStatePayload>(`/api/projects/${projectId}/speakers/${encodeURIComponent(speakerUuid)}/rename`, {
+      method: 'PUT',
+      body: JSON.stringify({ display_name: displayName }),
+    }),
+  updateSpeakerVoice: (
+    projectId: string,
+    speakerUuid: string,
+    body: { voice_id?: string; style?: string; speech_rate?: number; volume?: number }
+  ) =>
+    apiFetch<SpeakerStatePayload>(`/api/projects/${projectId}/speakers/${encodeURIComponent(speakerUuid)}/voice`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  mergeSpeakers: (projectId: string, sourceSpeakerUuid: string, targetSpeakerUuid: string) =>
+    apiFetch<SpeakerStatePayload>(`/api/projects/${projectId}/speakers/merge`, {
+      method: 'POST',
+      body: JSON.stringify({ source_speaker_uuid: sourceSpeakerUuid, target_speaker_uuid: targetSpeakerUuid }),
+    }),
+  splitSpeaker: (
+    projectId: string,
+    body: {
+      source_speaker_uuid: string
+      subtitle_segment_ids: string[]
+      new_display_name?: string
+      new_voice_id?: string
+    }
+  ) =>
+    apiFetch<SpeakerStatePayload>(`/api/projects/${projectId}/speakers/split`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  assignSegmentSpeaker: (projectId: string, subtitleSegmentId: string, speakerUuid: string | null) =>
+    apiFetch<SpeakerStatePayload>(
+      `/api/projects/${projectId}/speakers/segments/${encodeURIComponent(subtitleSegmentId)}/assign`,
+      { method: 'PUT', body: JSON.stringify({ speaker_uuid: speakerUuid }) }
+    ),
+  overrideSegmentVoice: (projectId: string, subtitleSegmentId: string, voiceId: string | null) =>
+    apiFetch<SpeakerStatePayload>(
+      `/api/projects/${projectId}/speakers/segments/${encodeURIComponent(subtitleSegmentId)}/voice`,
+      { method: 'PUT', body: JSON.stringify({ voice_id: voiceId }) }
+    ),
+  recommendSpeakerVoices: (projectId: string, applyToUnlocked = false) =>
+    apiFetch<{
+      ok: boolean
+      engine: string
+      voices_considered: number
+      recommendations: Array<Record<string, any>>
+      state: SpeakerStatePayload
+    }>(`/api/projects/${projectId}/speakers/recommend-voices`, {
+      method: 'POST',
+      body: JSON.stringify({ apply_to_unlocked: applyToUnlocked }),
+    }),
+  confirmSpeakerVoice: (projectId: string, speakerUuid: string, voiceId?: string) =>
+    apiFetch<SpeakerStatePayload>(
+      `/api/projects/${projectId}/speakers/${encodeURIComponent(speakerUuid)}/confirm-voice`,
+      { method: 'POST', body: JSON.stringify(voiceId ? { voice_id: voiceId } : {}) }
+    ),
+  undoSpeakerCorrection: (projectId: string) =>
+    apiFetch<SpeakerStatePayload & { undone_operation?: { id: string; operation_type: string; summary: string } }>(
+      `/api/projects/${projectId}/speakers/undo`,
+      { method: 'POST' }
+    ),
 }
 
 export interface TTSVoiceProfile {
   voice_id: string
   provider_id: 'vieneu' | string
   display_name: string
-  gender?: string | null
+  source?: string
+  is_custom?: boolean
+  gender?: 'male' | 'female' | 'neutral' | 'unknown' | string | null
+  age_group?: 'child' | 'young' | 'middle_aged' | 'elderly' | 'unknown' | string
+  voice_tone?: string[]
+  style?: string[]
   language: string
   accent?: string | null
   voice_type: 'PRESET' | 'CLONED'
@@ -869,6 +1002,7 @@ export interface AiVoiceMappingItem {
 
 export interface DubbingSpeaker {
   id: string
+  speaker_uuid?: string
   dubbing_project_id: string
   speaker_key: string
   display_name: string
@@ -880,6 +1014,13 @@ export interface DubbingSpeaker {
   default_style: string
   speech_rate: number
   volume: number
+  status?: string
+  confidence?: number | null
+  turn_count?: number
+  total_speech_seconds?: number
+  pitch_band?: string
+  vocal_group?: string
+  is_auto_detected?: boolean
   notes?: string | null
 }
 
@@ -911,7 +1052,14 @@ export interface DubbingSegment {
   start_ms: number
   end_ms: number
   speaker_id?: string | null
+  speaker_uuid?: string | null
+  speaker_voice_id?: string | null
   voice_id: string
+  voice_override_id?: string | null
+  voice_source?: 'segment_override' | 'speaker_default' | 'project_default' | string
+  diarization_confidence?: number | null
+  diarization_status?: string
+  multi_speaker_overlap?: boolean
   style: string
   provider: string
   model_id: string
@@ -935,6 +1083,7 @@ export interface DubbingJob {
   dubbing_project_id: string
   project_id: string
   job_type: string
+  mode?: 'single_voice' | 'multi_speaker' | string | null
   state: string
   progress_percent: number
   current_step_message: string
@@ -947,13 +1096,41 @@ export interface DubbingJob {
   finished_at?: string | null
 }
 
+export interface DubbingModeSummary {
+  mode: 'single_voice' | 'multi_speaker' | string
+  counts: {
+    total: number
+    pending: number
+    processing: number
+    completed: number
+    failed: number
+    cached: number
+    skipped: number
+  }
+  mixed_audio_available: boolean
+  mixed_audio_path?: string | null
+  mixed_size_mb?: number
+  updated_at?: string | null
+  synced_disk?: {
+    file_count: number
+    total_bytes: number
+    total_mb: number
+  }
+}
+
 export interface DubbingProjectState {
+  active_mode?: 'single_voice' | 'multi_speaker' | string
+  mode_summaries?: {
+    single_voice: DubbingModeSummary
+    multi_speaker: DubbingModeSummary
+  }
   dubbing_project: {
     id: string
     project_id: string
     track_id?: string | null
     approval_mode: string
     mode: string
+    persisted_mode?: string
     provider: 'vieneu' | string
     model_id: string
     language_code: string
@@ -966,7 +1143,10 @@ export interface DubbingProjectState {
     separation_quality_note?: string | null
     separated_stems_available?: boolean
     expressive_mode?: boolean
+    mixed_audio_mtime?: number
     mixed_audio_available: boolean
+    mixed_single_audio_available?: boolean
+    mixed_multi_audio_available?: boolean
     legacy_gemini_migrated: boolean
   }
   speakers: DubbingSpeaker[]
@@ -987,4 +1167,113 @@ export interface DubbingProjectState {
     total_mb: number
     cache_dir: string
   }
+}
+
+export interface SpeakerSampleClip {
+  turn_id: string
+  start_time: number
+  end_time: number
+  duration_seconds: number
+  confidence: number
+  is_anchor: boolean
+}
+
+export interface AudioSpeakerProfile {
+  id: string
+  speaker_uuid: string
+  speaker_key: string
+  display_name: string
+  voice_id: string
+  voice_locked?: boolean
+  recommended_voice_id?: string | null
+  recommendation_confidence?: number | null
+  recommendation_reason?: string[]
+  recommendation_alternatives?: Array<{
+    voice_id: string
+    display_name: string
+    score: number
+    gender?: string
+    age_group?: string
+  }>
+  acoustic_profile?: Record<string, any>
+  provider_id: string
+  default_style: string
+  speech_rate: number
+  volume: number
+  status: string
+  confidence?: number | null
+  turn_count: number
+  segment_count: number
+  total_speech_seconds: number
+  embedding_cohesion?: number | null
+  f0_median_hz?: number | null
+  pitch_band: string
+  vocal_group: string
+  vocal_group_confidence: number
+  is_auto_detected: boolean
+  sample_clips: SpeakerSampleClip[]
+}
+
+export interface SpeakerReviewItem {
+  dubbing_segment_id: string
+  subtitle_segment_id: string
+  segment_index: number
+  start_ms: number
+  end_ms: number
+  original_text: string
+  translated_text: string
+  suggested_speaker_uuid?: string | null
+  diarization_confidence?: number | null
+  status: string
+  multi_speaker_overlap: boolean
+}
+
+export interface SpeakerJob {
+  id: string
+  dubbing_project_id: string
+  project_id: string
+  state: string
+  progress_percent: number
+  current_step_message: string
+  error_message?: string | null
+  metrics?: Record<string, any>
+  started_at?: string | null
+  finished_at?: string | null
+}
+
+export interface SpeakerStatePayload {
+  project_id: string
+  dubbing_project_id: string
+  mode: string
+  ui_state: 'not_analyzed' | 'analyzing' | 'completed' | 'partial_ambiguous' | 'awaiting_review' | 'model_error' | 'worker_busy' | string
+  models: {
+    ready: boolean
+    missing_models: string[]
+    dependencies_ok: boolean
+    dependency_error?: string | null
+    seg_size_mb: number
+    emb_size_mb: number
+  }
+  audio_source_available: boolean
+  audio_source_kind: string
+  speakers: AudioSpeakerProfile[]
+  review_queue: SpeakerReviewItem[]
+  counts: {
+    speakers: number
+    turns: number
+    segments_total: number
+    segments_assigned: number
+    segments_ambiguous: number
+    segments_needs_review: number
+    voice_overrides: number
+  }
+  corrections: Array<{
+    id: string
+    operation_type: string
+    summary: string
+    is_undone: boolean
+    created_at?: string | null
+  }>
+  can_undo: boolean
+  latest_job: SpeakerJob | null
 }

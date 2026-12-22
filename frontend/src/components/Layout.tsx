@@ -1,5 +1,5 @@
-import React from 'react'
-import { NavLink, Outlet } from 'react-router-dom'
+import React, { useEffect, useState } from 'react'
+import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
   Captions,
@@ -13,7 +13,7 @@ import {
   ShieldCheck,
 } from 'lucide-react'
 import { api } from '../lib/api'
-import { cn } from '../lib/utils'
+import { cn, getActiveProjectIdSession, setActiveProjectIdSession } from '../lib/utils'
 
 const NAV_ITEMS = [
   { to: '/', label: 'Tổng quan', icon: LayoutDashboard, end: true },
@@ -27,6 +27,23 @@ const NAV_ITEMS = [
 ]
 
 export function Layout() {
+  const location = useLocation()
+  const [sessionProjectId, setSessionProjectId] = useState<string>(() => getActiveProjectIdSession())
+
+  useEffect(() => {
+    const m = location.pathname.match(/^\/(?:projects|editor|dubbing)\/([^/]+)/)
+    const qId = new URLSearchParams(location.search).get('id')
+    if (m && m[1]) {
+      setActiveProjectIdSession(m[1])
+      setSessionProjectId(m[1])
+    } else if (location.pathname === '/projects' && qId) {
+      setActiveProjectIdSession(qId)
+      setSessionProjectId(qId)
+    } else {
+      setSessionProjectId(getActiveProjectIdSession())
+    }
+  }, [location.pathname, location.search])
+
   const { data: health } = useQuery({
     queryKey: ['health'],
     queryFn: api.getHealth,
@@ -53,19 +70,30 @@ export function Layout() {
         <nav className="flex-1 space-y-1 p-3">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon
+            const targetTo =
+              sessionProjectId && item.to === '/projects'
+                ? `/projects?id=${encodeURIComponent(sessionProjectId)}`
+                : sessionProjectId && (item.to === '/editor' || item.to === '/dubbing')
+                ? `${item.to}/${sessionProjectId}`
+                : item.to
             return (
               <NavLink
                 key={item.to}
-                to={item.to}
+                to={targetTo}
                 end={item.end}
-                className={({ isActive }) =>
-                  cn(
+                className={({ isActive }) => {
+                  const isSectionActive =
+                    isActive ||
+                    (item.to === '/editor' && location.pathname.startsWith('/editor')) ||
+                    (item.to === '/dubbing' && location.pathname.startsWith('/dubbing')) ||
+                    (item.to === '/projects' && location.pathname.startsWith('/projects'))
+                  return cn(
                     'flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors',
-                    isActive
+                    isSectionActive
                       ? 'bg-[#315EFB]/15 text-white border border-[#315EFB]/35'
                       : 'text-slate-400 hover:bg-[#161922] hover:text-slate-100 border border-transparent'
                   )
-                }
+                }}
               >
                 <Icon className="h-4 w-4 shrink-0 text-[#7BA0FF]" />
                 <span className="truncate">{item.label}</span>

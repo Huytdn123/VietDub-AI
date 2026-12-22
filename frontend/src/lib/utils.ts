@@ -166,6 +166,26 @@ export function suggestionStatusLabelVi(status: string): string {
   return map[status] || status
 }
 
+const ACTIVE_PROJECT_SESSION_KEY = 'vietdub_active_project_id'
+
+export function getActiveProjectIdSession(): string {
+  try {
+    return window.sessionStorage.getItem(ACTIVE_PROJECT_SESSION_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+
+export function setActiveProjectIdSession(projectId: string | null | undefined): void {
+  try {
+    if (projectId && projectId.trim()) {
+      window.sessionStorage.setItem(ACTIVE_PROJECT_SESSION_KEY, projectId.trim())
+    }
+  } catch {
+    // ignore storage quota / privacy mode errors
+  }
+}
+
 export function computeTextMetrics(text: string, startSec: number, endSec: number) {
   const normalized = (text || '').replace(/\r\n/g, '\n').trim()
   const lines = normalized ? normalized.split('\n').map((l) => l.trim()).filter(Boolean) : []

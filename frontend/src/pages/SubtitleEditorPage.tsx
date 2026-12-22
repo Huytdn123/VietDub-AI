@@ -53,6 +53,8 @@ import { buildNeighborOcrFallbackMap, computeAdaptiveMaskLayout, sanitizeOcrBbox
 import {
   computeTextMetrics,
   formatRelativeDate,
+  getActiveProjectIdSession,
+  setActiveProjectIdSession,
   formatTimecode,
   parseTimecode,
 } from '../lib/utils'
@@ -117,6 +119,9 @@ interface SegmentCardActions {
   fieldEdit: (id: string, field: 'original_text' | 'translated_text', value: string) => void
   focusTranslation: (id: string, currentVal: string) => void
   restoreTranslation: (id: string) => void
+  assignSpeaker: (subtitleSegId: string, speakerUuid: string | null) => void
+  overrideVoice: (subtitleSegId: string, voiceId: string | null) => void
+  playOrigSample: (seg: SubtitleSegment) => void
 }
 
 interface SegmentCardProps {
@@ -131,6 +136,9 @@ interface SegmentCardProps {
   targetCpsMax: number
   initialTransValue?: string
   historyItems?: Array<{ id: string; summary: string; created_at: string }>
+  speakerOptions?: Array<{ speaker_uuid: string; display_name: string; voice_id: string }>
+  voiceOptions?: Array<{ voice_id: string; display_name: string }>
+  dubMeta?: { speaker_uuid?: string | null; voice_id?: string; voice_override_id?: string | null; diarization_status?: string }
   actionsRef: React.RefObject<SegmentCardActions>
 }
 
@@ -147,6 +155,9 @@ const SubtitleSegmentCard = React.memo<SegmentCardProps>(
     targetCpsMax,
     initialTransValue,
     historyItems,
+    speakerOptions,
+    voiceOptions,
+    dubMeta,
     actionsRef,
   }) => {
     const metrics = useMemo(
@@ -201,9 +212,55 @@ const SubtitleSegmentCard = React.memo<SegmentCardProps>(
             </Badge>
             <Badge tone={cpsAlert ? 'danger' : 'neutral'}>{metrics.cps} CPS</Badge>
             {seg.original_text && !seg.translated_text && <Badge tone="danger">Thiếu bản dịch</Badge>}
+            {dubMeta?.diarization_status === 'ambiguous' && (
+              <Badge tone="warning">Chưa rõ người nói</Badge>
+            )}
+            {dubMeta?.voice_override_id && (
+              <Badge tone="accent">Giọng riêng: {dubMeta.voice_override_id}</Badge>
+            )}
           </div>
 
           <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+            {speakerOptions && speakerOptions.length > 0 && (
+              <select
+                className="h-6 max-w-[115px] rounded border border-[#2A3042] bg-[#0B0C10] px-1.5 text-[10px] text-slate-200 focus:border-[#315EFB] focus:outline-none cursor-pointer"
+                value={dubMeta?.speaker_uuid || ''}
+                title="Đổi người nói (không cần dịch lại)"
+                onChange={(e) => actionsRef.current.assignSpeaker(seg.id, e.target.value || null)}
+              >
+                <option value="">Chưa rõ</option>
+                {speakerOptions.map((sp) => (
+                  <option key={sp.speaker_uuid} value={sp.speaker_uuid}>
+                    {sp.display_name}
+                  </option>
+                ))}
+              </select>
+            )}
+            {speakerOptions && speakerOptions.length > 0 && voiceOptions && voiceOptions.length > 0 && (
+              <select
+                className="h-6 max-w-[105px] rounded border border-[#2A3042] bg-[#0B0C10] px-1.5 text-[10px] text-[#9BB7FF] focus:border-[#315EFB] focus:outline-none cursor-pointer"
+                value={dubMeta?.voice_override_id || ''}
+                title="Đổi giọng Việt riêng cho câu này"
+                onChange={(e) => actionsRef.current.overrideVoice(seg.id, e.target.value || null)}
+              >
+                <option value="">{dubMeta?.voice_id || 'Mặc định'}</option>
+                {voiceOptions.map((v) => (
+                  <option key={v.voice_id} value={v.voice_id}>
+                    Riêng: {v.display_name}
+                  </option>
+                ))}
+              </select>
+            )}
+            {speakerOptions && speakerOptions.length > 0 && (
+              <button
+                type="button"
+                onClick={() => actionsRef.current.playOrigSample(seg)}
+                className="rounded p-1 text-slate-400 hover:bg-[#1E2330] hover:text-[#7BA0FF] cursor-pointer"
+                title="Nghe âm thanh gốc câu này"
+              >
+                <Volume2 className="h-3.5 w-3.5" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => actionsRef.current.openRetranslate(seg)}
@@ -307,8 +364,14 @@ export function SubtitleEditorPage() {
     queryFn: api.listProjects,
   })
 
-  const activeProjectId = routeProjectId || projects[0]?.id || ''
+  const sessionProjId = getActiveProjectIdSession()
+  const fallbackProjId = projects.some((p) => p.id === sessionProjId) ? sessionProjId : (projects[0]?.id || '')
+  const activeProjectId = routeProjectId || fallbackProjId
   const activeProject: ProjectSummary | undefined = projects.find((p) => p.id === activeProjectId)
+
+  useEffect(() => {
+    if (activeProjectId) setActiveProjectIdSession(activeProjectId)
+  }, [activeProjectId])
 
   const { data: subData, isLoading: subsLoading } = useQuery({
     queryKey: ['subtitles', activeProjectId],
@@ -322,8 +385,55 @@ export function SubtitleEditorPage() {
     enabled: Boolean(activeProjectId),
     retry: false,
   })
-  const hasAnyDubbedSeg = Boolean(dubbingSummary?.has_any_dubbed_audio)
-  const dubMixedAvailable = Boolean(dubbingSummary?.mixed_audio_available && hasAnyDubbedSeg)
+  const { data: speakerState, refetch: refetchSpeakers } = useQuery({
+    queryKey: ['project-speakers', activeProjectId],
+    queryFn: () => api.getProjectSpeakers(activeProjectId),
+    enabled: Boolean(activeProjectId),
+    retry: false,
+  })
+  const { data: fullDubbingForEditor, refetch: refetchFullDubEditor } = useQuery({
+    queryKey: ['dubbing-project', activeProjectId],
+    queryFn: () => api.getProjectDubbing(activeProjectId),
+    enabled: Boolean(activeProjectId && (speakerState?.speakers?.length || 0) > 0),
+    retry: false,
+  })
+  const { data: editorVoicesRes } = useQuery({
+    queryKey: ['dubbing-voices', 'vieneu', activeProjectId],
+    queryFn: () => api.listDubbingVoices({ provider_id: 'vieneu', project_id: activeProjectId }),
+    enabled: Boolean(activeProjectId && (speakerState?.speakers?.length || 0) > 0),
+    retry: false,
+  })
+  const editorSpeakerOptions = useMemo(
+    () => (speakerState?.speakers || []).map((s) => ({ speaker_uuid: s.speaker_uuid, display_name: s.display_name, voice_id: s.voice_id })),
+    [speakerState?.speakers]
+  )
+  const editorVoiceOptions = useMemo(
+    () => (editorVoicesRes?.voices || []).map((v) => ({ voice_id: v.voice_id, display_name: v.display_name })),
+    [editorVoicesRes?.voices]
+  )
+  const dubMetaBySubId = useMemo(() => {
+    const m = new Map<string, { speaker_uuid?: string | null; voice_id?: string; voice_override_id?: string | null; diarization_status?: string }>()
+    for (const ds of fullDubbingForEditor?.segments || []) {
+      m.set(ds.subtitle_segment_id, {
+        speaker_uuid: ds.speaker_uuid,
+        voice_id: ds.voice_id,
+        voice_override_id: ds.voice_override_id,
+        diarization_status: ds.diarization_status,
+      })
+    }
+    return m
+  }, [fullDubbingForEditor?.segments])
+  const origSampleAudioRef = useRef<HTMLAudioElement | null>(null)
+  const hasSingleDub = Boolean(dubbingSummary?.mixed_single_audio_available)
+  const hasMultiDub = Boolean(dubbingSummary?.mixed_multi_audio_available)
+  const dubMixedAvailable = hasSingleDub || hasMultiDub
+  const [dubPreviewMode, setDubPreviewMode] = useState<'single_voice' | 'multi_speaker'>('single_voice')
+  const effectiveDubPreviewMode: 'single_voice' | 'multi_speaker' =
+    dubPreviewMode === 'multi_speaker' && hasMultiDub
+      ? 'multi_speaker'
+      : hasSingleDub
+      ? 'single_voice'
+      : 'multi_speaker'
   const dubbedSubSegIds = useMemo(
     () => new Set<string>(dubbingSummary?.dubbed_subtitle_segment_ids || []),
     [dubbingSummary?.dubbed_subtitle_segment_ids]
@@ -1223,6 +1333,31 @@ export function SubtitleEditorPage() {
       const origVal = initialTransRef.current[id]
       if (origVal !== undefined) handleFieldEdit(id, 'translated_text', origVal)
     },
+    assignSpeaker: async (subtitleSegId, speakerUuid) => {
+      if (!activeProjectId) return
+      try {
+        await api.assignSegmentSpeaker(activeProjectId, subtitleSegId, speakerUuid)
+        await Promise.all([refetchSpeakers(), refetchFullDubEditor()])
+      } catch (err) {
+        setErrorNotice((err as Error).message)
+      }
+    },
+    overrideVoice: async (subtitleSegId, voiceId) => {
+      if (!activeProjectId) return
+      try {
+        await api.overrideSegmentVoice(activeProjectId, subtitleSegId, voiceId)
+        await Promise.all([refetchSpeakers(), refetchFullDubEditor()])
+      } catch (err) {
+        setErrorNotice((err as Error).message)
+      }
+    },
+    playOrigSample: (seg) => {
+      if (!activeProjectId || !origSampleAudioRef.current) return
+      const s = seg.start_seconds.toFixed(2)
+      const e = Math.max(seg.start_seconds + 0.6, seg.end_seconds).toFixed(2)
+      origSampleAudioRef.current.src = `/api/projects/${activeProjectId}/speakers/audio-sample?start_s=${s}&end_s=${e}`
+      origSampleAudioRef.current.play().catch(() => undefined)
+    },
   }
 
   const videoUrl = activeProject?.media ? `/api/projects/${activeProject.id}/video` : null
@@ -1642,8 +1777,24 @@ export function SubtitleEditorPage() {
                     title="Phát bản lồng tiếng Local TTS thay cho âm thanh gốc của video"
                   >
                     <Volume2 className="h-3.5 w-3.5" />
-                    {dubDemoActive ? 'Đang phát lồng tiếng' : 'Nghe lồng tiếng'}
+                    {dubDemoActive
+                      ? `Đang phát: ${effectiveDubPreviewMode === 'multi_speaker' ? 'Đa giọng' : '1 giọng'}`
+                      : `Nghe lồng tiếng${hasSingleDub && hasMultiDub ? '' : hasMultiDub ? ' (Đa giọng)' : ' (1 giọng)'}`}
                   </Button>
+                  {hasSingleDub && hasMultiDub && (
+                    <Select
+                      className="h-8 w-32 text-[11px]"
+                      value={effectiveDubPreviewMode}
+                      onChange={(e) => {
+                        setDubPreviewMode(e.target.value as 'single_voice' | 'multi_speaker')
+                        setDubAudioBust(Date.now())
+                      }}
+                      title="Chọn bản lồng tiếng để nghe thử"
+                    >
+                      <option value="single_voice">1 giọng</option>
+                      <option value="multi_speaker">Đa giọng</option>
+                    </Select>
+                  )}
                   {dubSourceMode === 'original_ducking' && (
                     <Button
                       size="sm"
@@ -1692,7 +1843,7 @@ export function SubtitleEditorPage() {
               {dubMixedAvailable && activeProjectId && (
                 <audio
                   ref={dubAudioRef}
-                  src={`/api/projects/${activeProjectId}/dubbing/mixed-audio?v=${dubAudioBust}`}
+                  src={`/api/projects/${activeProjectId}/dubbing/mixed-audio?mode=${effectiveDubPreviewMode}&v=${dubAudioBust}`}
                   preload="auto"
                   className="hidden"
                 />
@@ -1954,11 +2105,15 @@ export function SubtitleEditorPage() {
                       targetCpsMax={targetCpsMax}
                       initialTransValue={initialTransRef.current[seg.id]}
                       historyItems={historyItems}
+                      speakerOptions={editorSpeakerOptions}
+                      voiceOptions={editorVoiceOptions}
+                      dubMeta={dubMetaBySubId.get(seg.id)}
                       actionsRef={cardActionsRef}
                     />
                   )
                 })}
               </div>
+              <audio ref={origSampleAudioRef} className="hidden" />
             </div>
           )}
         </div>
