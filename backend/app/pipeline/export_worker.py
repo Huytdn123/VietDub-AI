@@ -24,6 +24,7 @@ from app.media.ffmpeg import (
 )
 from app.media.subtitle_io import extract_tight_ocr_roi_fallback, format_ass, format_srt, format_vtt, to_iso639_2_lang
 from app.models import DubbingProject, ExportJob, MediaFile, Project, SubtitleSegment, SubtitleSuggestion, SubtitleTrack
+from app.pipeline.text_filters import is_credit_or_metadata_line
 from app.pipeline.events import job_event_bus
 from app.pipeline.smart_fix import SubtitleLimits, measure_text_metrics
 from app.schemas import ExportQaItem, ExportQaReportOut
@@ -122,9 +123,13 @@ def build_export_qa_report(
 
     app_cfg = get_app_config(db)
     limits = SubtitleLimits.from_app_config(app_cfg)
-    segments = db.scalars(
-        select(SubtitleSegment).where(SubtitleSegment.track_id == track.id).order_by(SubtitleSegment.segment_index)
-    ).all()
+    segments = [
+        s
+        for s in db.scalars(
+            select(SubtitleSegment).where(SubtitleSegment.track_id == track.id).order_by(SubtitleSegment.segment_index)
+        ).all()
+        if s.review_status != "skipped_credit" and not is_credit_or_metadata_line(s.original_text, s.translated_text)
+    ]
     pending_count = len(
         db.scalars(
             select(SubtitleSuggestion.id).where(
@@ -455,11 +460,15 @@ class ExportJobManager:
             media = db.scalar(select(MediaFile).where(MediaFile.project_id == ej.project_id))
             if not project or not media:
                 raise RuntimeError("Không tìm thấy dự án hoặc video gốc.")
-            segments = db.scalars(
-                select(SubtitleSegment)
-                .where(SubtitleSegment.track_id == ej.track_id)
-                .order_by(SubtitleSegment.segment_index)
-            ).all()
+            segments = [
+                s
+                for s in db.scalars(
+                    select(SubtitleSegment)
+                    .where(SubtitleSegment.track_id == ej.track_id)
+                    .order_by(SubtitleSegment.segment_index)
+                ).all()
+                if s.review_status != "skipped_credit" and not is_credit_or_metadata_line(s.original_text, s.translated_text)
+            ]
             if not segments:
                 raise RuntimeError("Track phụ đề trống, không thể xuất video.")
 

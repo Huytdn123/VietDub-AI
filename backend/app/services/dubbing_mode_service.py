@@ -472,10 +472,7 @@ def summarize_mode_state(db: Session, dp: DubbingProject, mode: str) -> Dict[str
     mixed_p = get_mode_mixed_path(dp, norm)
     has_mode_audio = counts["completed"] > 0 or any(
         st.generation_status in {"COMPLETED", "SYNCED", "CACHED"}
-        and (
-            (st.synced_audio_path and Path(st.synced_audio_path).is_file())
-            or (st.audio_asset_path and Path(st.audio_asset_path).is_file())
-        )
+        and bool(st.synced_audio_path and Path(st.synced_audio_path).is_file())
         for st in states
     )
     disk = _mode_synced_disk_usage(dp.project_id, norm)
@@ -568,9 +565,16 @@ def reset_mode_dubbing(db: Session, dp: DubbingProject, mode: str) -> Dict[str, 
             except OSError:
                 pass
 
-    # 2. Remove mixed audio file for this mode (+ obsolete legacy mixed_preview.*)
+    # 2. Remove mixed & temporary dialogue audio files for this mode (+ obsolete legacy mixed_preview.*)
+    deleted_names = {
+        mode_paths["mixed_m4a"].name,
+        mode_paths["dialogue_wav"].name,
+        "mixed_preview.m4a",
+        "mixed_preview.wav",
+    }
     for cand in (
         mode_paths["mixed_m4a"],
+        mode_paths["dialogue_wav"],
         exports_dir / "mixed_preview.m4a",
         exports_dir / "mixed_preview.wav",
     ):
@@ -590,7 +594,9 @@ def reset_mode_dubbing(db: Session, dp: DubbingProject, mode: str) -> Dict[str, 
     else:
         dp.mixed_multi_audio_path = None
         dp.multi_updated_at = None
-    if normalize_mode(dp.mode) == norm:
+    if normalize_mode(dp.mode) == norm or (
+        dp.mixed_audio_path and Path(dp.mixed_audio_path).name in deleted_names
+    ):
         dp.mixed_audio_path = None
 
     # 3. Collect cache files referenced by the opposite mode so we NEVER break the opposite mode
@@ -623,7 +629,16 @@ def reset_mode_dubbing(db: Session, dp: DubbingProject, mode: str) -> Dict[str, 
         ).all()
     )
     target_cache_files: set[Path] = set()
+    preserved_shared_cache = 0
     for st in states:
+        if st.cache_key and st.cache_key in other_cache_keys:
+            preserved_shared_cache += 1
+        elif st.audio_asset_path:
+            try:
+                if str(Path(st.audio_asset_path).resolve()) in other_cache_paths:
+                    preserved_shared_cache += 1
+            except Exception:
+                pass
         if st.audio_asset_path:
             p = Path(st.audio_asset_path)
             try:
@@ -637,6 +652,7 @@ def reset_mode_dubbing(db: Session, dp: DubbingProject, mode: str) -> Dict[str, 
             if cp.is_relative_to(cache_dir) and str(cp) not in other_cache_paths:
                 target_cache_files.add(cp)
 
+        st.cache_key = None
         st.audio_asset_path = None
         st.synced_audio_path = None
         st.audio_duration_ms = None
@@ -647,7 +663,22 @@ def reset_mode_dubbing(db: Session, dp: DubbingProject, mode: str) -> Dict[str, 
         if st.generation_status != "SKIPPED":
             st.generation_status = "PENDING"
 
-    preserved_shared_cache = 0
+    # Also remove any orphaned WAV files inside cache/ that are not referenced by the opposite mode
+    if cache_dir.is_dir():
+        for cf in list(cache_dir.iterdir()):
+            if not cf.is_file() or cf.suffix.lower() != ".wav":
+                continue
+            try:
+                rcf = cf.resolve()
+                if (
+                    rcf.is_relative_to(cache_dir)
+                    and str(rcf) not in other_cache_paths
+                    and rcf.stem not in other_cache_keys
+                ):
+                    target_cache_files.add(rcf)
+            except Exception:
+                pass
+
     for cf in target_cache_files:
         if cf.is_file():
             sz = cf.stat().st_size
@@ -657,15 +688,13 @@ def reset_mode_dubbing(db: Session, dp: DubbingProject, mode: str) -> Dict[str, 
                 freed_bytes += sz
             except OSError:
                 pass
-    for ost_k in other_cache_keys:
-        if any(st.cache_key == ost_k for st in states):
-            preserved_shared_cache += 1
 
     # Mirror clean reset onto legacy DubbingSegment columns ONLY when wiping single_voice
     if norm == "single_voice":
         for seg in db.scalars(
             select(DubbingSegment).where(DubbingSegment.dubbing_project_id == dp.id)
         ).all():
+            seg.cache_key = None
             seg.audio_asset_path = None
             seg.synced_audio_path = None
             seg.audio_duration_ms = None

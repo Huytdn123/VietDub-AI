@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 SEG_MODEL_NAME = "pyannote_seg_3_0_int8.onnx"
 EMB_MODEL_NAME = "3dspeaker_campplus_zh_en_16k.onnx"
 EMB2_MODEL_NAME = "wespeaker_zh_cnceleb_resnet34_LM.onnx"
+GENDER_MODEL_NAME = "voice_gender_ecapa_q8.onnx"
 TARGET_SR = 16000
 
 SPEAKER_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
@@ -52,6 +53,13 @@ SPEAKER_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "sha256": "ad912392602573e08dc7a9f53da5b64588413ac135d62490b86ead7eb6e28381",
         "expected_bytes": 26530587,
         "license": "Apache-2.0",
+        "optional": True,
+    },
+    GENDER_MODEL_NAME: {
+        "url": "https://huggingface.co/Alice-Sabrina-Ivy/voice-gender-classifier-onnx-q8/resolve/main/onnx/model_quantized.onnx",
+        "sha256": "33a7f84f17d5ceee61aae8b23488e06fc1e3295a44eaf7eb5744f3e01e380784",
+        "expected_bytes": 15779619,
+        "license": "MIT",
         "optional": True,
     },
 }
@@ -96,6 +104,7 @@ def check_speaker_models() -> Dict[str, Any]:
     seg_path = models_dir / SEG_MODEL_NAME
     emb_path = models_dir / EMB_MODEL_NAME
     emb2_path = models_dir / EMB2_MODEL_NAME
+    gender_path = models_dir / GENDER_MODEL_NAME
     missing: List[str] = []
     missing_optional: List[str] = []
     if not seg_path.is_file() or seg_path.stat().st_size < 100_000:
@@ -105,6 +114,9 @@ def check_speaker_models() -> Dict[str, Any]:
     emb2_ok = emb2_path.is_file() and emb2_path.stat().st_size >= 1_000_000
     if not emb2_ok:
         missing_optional.append(EMB2_MODEL_NAME)
+    gender_ok = gender_path.is_file() and gender_path.stat().st_size >= 1_000_000
+    if not gender_ok:
+        missing_optional.append(GENDER_MODEL_NAME)
     deps_ok = True
     dep_error: Optional[str] = None
     try:
@@ -120,6 +132,8 @@ def check_speaker_models() -> Dict[str, Any]:
         "emb_model_path": str(emb_path),
         "secondary_emb_model_path": str(emb2_path),
         "secondary_emb_ready": emb2_ok and deps_ok,
+        "gender_model_path": str(gender_path),
+        "gender_model_ready": gender_ok,
         "missing_models": missing,
         "missing_optional_models": missing_optional,
         "dependencies_ok": deps_ok,
@@ -127,6 +141,7 @@ def check_speaker_models() -> Dict[str, Any]:
         "seg_size_mb": round(seg_path.stat().st_size / (1024 * 1024), 2) if seg_path.is_file() else 0.0,
         "emb_size_mb": round(emb_path.stat().st_size / (1024 * 1024), 2) if emb_path.is_file() else 0.0,
         "secondary_emb_size_mb": round(emb2_path.stat().st_size / (1024 * 1024), 2) if emb2_path.is_file() else 0.0,
+        "gender_size_mb": round(gender_path.stat().st_size / (1024 * 1024), 2) if gender_path.is_file() else 0.0,
     }
 
 
@@ -500,6 +515,57 @@ def _consolidate_over_split_clusters(raw_turns: List[Dict[str, Any]]) -> Dict[st
         if best_m is not None:
             sim, m = best_m
             logger.info("Consolidation absorb fragment %s (%d turns, %.1fs) -> %s (sim=%.3f)", k, len(ck["idxs"]), ck["dur"], m, sim)
+            for t_idx in ck["idxs"]:
+                raw_turns[t_idx]["is_anchor"] = False
+            clusters[m]["idxs"].extend(ck["idxs"])
+            clusters[m]["dur"] += ck["dur"]
+            del clusters[k]
+            absorbs_count += 1
+
+    # Stage B2: Auto-merge tiny 1-turn short clusters (<= 2.5s) into the closest major cluster
+    # when both CAM++ and WeSpeaker agree (prevents orphan singleton cards like SPEAKER_11/12/14/15).
+    def _centroid_m2(c: Dict[str, Any]) -> Optional[np.ndarray]:
+        ms = [raw_turns[i]["embedding_m2"] for i in c["idxs"] if raw_turns[i].get("embedding_m2") is not None]
+        if not ms:
+            return None
+        v = np.mean(ms, axis=0)
+        n = float(np.linalg.norm(v))
+        return (v / n).astype(np.float32) if n > 1e-8 else None
+
+    for k in sorted(list(clusters.keys()), key=lambda x: clusters[x]["dur"]):
+        if k not in clusters or len(clusters) <= 1:
+            continue
+        ck = clusters[k]
+        if len(ck["idxs"]) != 1 or ck["dur"] > 2.5:
+            continue
+        cv = _centroid(ck)
+        if cv is None:
+            continue
+        cv2 = _centroid_m2(ck)
+        best_s1: Optional[Tuple[float, str]] = None
+        for m, cm in clusters.items():
+            if m == k:
+                continue
+            if len(cm["idxs"]) < 3 and cm["dur"] < 8.0:
+                continue
+            mv = _centroid(cm)
+            if mv is None:
+                continue
+            s1 = float(np.dot(cv, mv))
+            if s1 < 0.42:
+                continue
+            if cv2 is not None:
+                mv2 = _centroid_m2(cm)
+                if mv2 is not None and float(np.dot(cv2, mv2)) < 0.42:
+                    continue
+                s_rank = 0.5 * (s1 + float(np.dot(cv2, mv2))) if mv2 is not None else s1
+            else:
+                s_rank = s1
+            if best_s1 is None or s_rank > best_s1[0]:
+                best_s1 = (s_rank, m)
+        if best_s1 is not None:
+            s_rank, m = best_s1
+            logger.info("Auto-merge 1-turn cluster %s (%.1fs) -> %s (dual_sim=%.3f)", k, ck["dur"], m, s_rank)
             for t_idx in ck["idxs"]:
                 raw_turns[t_idx]["is_anchor"] = False
             clusters[m]["idxs"].extend(ck["idxs"])
@@ -925,6 +991,7 @@ def run_audio_diarization(
     source_audio_path: Path,
     audio_stream_index: Optional[int] = None,
     existing_anchor_embeddings: Optional[Dict[str, List[np.ndarray]]] = None,
+    subtitle_intervals: Optional[List[Tuple[float, float]]] = None,
     cluster_threshold: float = DEFAULT_CLUSTER_THRESHOLD,
     num_threads: int = 4,
     progress_cb: Optional[Callable[[float, str], None]] = None,
@@ -1061,26 +1128,25 @@ def run_audio_diarization(
                 }
             )
 
-        del emb_extractor
-        gc.collect()
-
-        # Sequential Dual-Model Cross-Verification (WeSpeaker CN-Celeb ResNet34-LM)
-        # Strictly loads ONE ONNX model at a time; gracefully falls back to CAM++ if missing/corrupted.
+        # Load CAM++ and WeSpeaker ONCE simultaneously (~52 MB total on disk)
+        # to eliminate repeated ONNX reloads during cross-verification and turn splitting.
         dual_stats: Dict[str, Any] = {
             "enabled": False,
             "model": EMB2_MODEL_NAME,
             "model_load_seconds": 0.0,
             "intraturn_splits": 0,
+            "subtitle_boundary_splits": 0,
             "auditor_splits": 0,
             "auditor_reassigned": 0,
             "auditor_kept_uncertain": 0,
             "fallback_reason": None,
         }
         emb2_path = Path(model_info.get("secondary_emb_model_path") or "")
+        emb2_ext: Any = None
         if model_info.get("secondary_emb_ready") and emb2_path.is_file():
             try:
                 if progress_cb:
-                    progress_cb(78.0, "Đang kiểm tra chéo người nói bằng WeSpeaker ResNet34-LM (CPU)...")
+                    progress_cb(76.0, "Đang nạp đồng thời CAM++ & WeSpeaker ResNet34-LM (1 lượt CPU)...")
                 t_m2_load = time.perf_counter()
                 emb2_ext = sherpa_onnx.SpeakerEmbeddingExtractor(
                     sherpa_onnx.SpeakerEmbeddingExtractorConfig(
@@ -1089,173 +1155,323 @@ def run_audio_diarization(
                     )
                 )
                 dual_stats["model_load_seconds"] = round(time.perf_counter() - t_m2_load, 3)
-                try:
-                    for tr in raw_turns:
-                        i0 = max(0, int(tr["start_time"] * TARGET_SR))
-                        i1 = min(len(mono), int(tr["end_time"] * TARGET_SR))
-                        tr["embedding_m2"] = _extract_embedding_for_clip(emb2_ext, mono[i0:i1], min_sec=0.45)
-                finally:
-                    del emb2_ext
-                    gc.collect()
+                for tr in raw_turns:
+                    i0 = max(0, int(tr["start_time"] * TARGET_SR))
+                    i1 = min(len(mono), int(tr["end_time"] * TARGET_SR))
+                    tr["embedding_m2"] = _extract_embedding_for_clip(emb2_ext, mono[i0:i1], min_sec=0.45)
                 dual_stats["enabled"] = True
-
-                # Intra-turn speaker-change scan on long valid turns (>= 1.60s)
-                # Load WeSpeaker ONCE -> scan all candidates -> release -> load CAM++ ONCE -> verify only flagged candidates!
-                emb1_path = Path(model_info["emb_model_path"])
-                candidates: List[Tuple[int, List[Tuple[float, float]], List[float], List[float]]] = []
-                long_idxs = [
-                    idx for idx, tr in enumerate(raw_turns)
-                    if tr["duration_seconds"] >= INTRATURN_MIN_SEC and not tr.get("is_overlap")
-                ]
-                if long_idxs:
-                    def _scan_windows_for_turn(s_t: float, e_t: float) -> Tuple[List[Tuple[float, float]], List[float]]:
-                        ivs: List[Tuple[float, float]] = []
-                        ctrs: List[float] = []
-                        cur_t = s_t + INTRATURN_WIN_SEC * 0.5
-                        while cur_t <= e_t - INTRATURN_WIN_SEC * 0.5 + 1e-6:
-                            ivs.append((max(s_t, cur_t - INTRATURN_WIN_SEC * 0.5), min(e_t, cur_t + INTRATURN_WIN_SEC * 0.5)))
-                            ctrs.append(round(cur_t, 3))
-                            cur_t += INTRATURN_HOP_SEC
-                        return ivs, ctrs
-
-                    def _dip_curve(ext_obj: Any, ivs: List[Tuple[float, float]]) -> List[float]:
-                        vs = [
-                            _extract_embedding_for_clip(ext_obj, mono[int(s * TARGET_SR) : int(e * TARGET_SR)], min_sec=0.35)
-                            for s, e in ivs
-                        ]
-                        out_c: List[float] = []
-                        for k in range(len(vs)):
-                            li, ri = max(0, k - 2), min(len(vs) - 1, k + 2)
-                            if li == ri or vs[li] is None or vs[ri] is None:
-                                out_c.append(1.0)
-                            else:
-                                out_c.append(round(float(np.dot(vs[li], vs[ri])), 3))
-                        return out_c
-
-                    # Pass 1: WeSpeaker ONCE
-                    m2_scan = sherpa_onnx.SpeakerEmbeddingExtractor(
-                        sherpa_onnx.SpeakerEmbeddingExtractorConfig(
-                            model=str(emb2_path), num_threads=max(1, min(8, int(num_threads)))
-                        )
-                    )
-                    try:
-                        for ti in long_idxs:
-                            tr = raw_turns[ti]
-                            ivs, ctrs = _scan_windows_for_turn(float(tr["start_time"]), float(tr["end_time"]))
-                            if len(ivs) < 3:
-                                continue
-                            c2 = _dip_curve(m2_scan, ivs)
-                            if min(c2) <= INTRATURN_CHANGE_COS_THR:
-                                candidates.append((ti, ivs, ctrs, c2))
-                    finally:
-                        del m2_scan
-                        gc.collect()
-
-                    # Pass 2: CAM++ ONCE on WeSpeaker-flagged candidates only
-                    split_map: Dict[int, float] = {}
-                    if candidates:
-                        m1_scan = sherpa_onnx.SpeakerEmbeddingExtractor(
-                            sherpa_onnx.SpeakerEmbeddingExtractorConfig(
-                                model=str(emb1_path), num_threads=max(1, min(8, int(num_threads)))
-                            )
-                        )
-                        try:
-                            provisional: List[Tuple[int, float]] = []
-                            for ti, ivs, ctrs, c2 in candidates:
-                                tr = raw_turns[ti]
-                                s0, e0 = float(tr["start_time"]), float(tr["end_time"])
-                                c1 = _dip_curve(m1_scan, ivs)
-                                best_k, best_w = -1, 2.0
-                                for k, sp in enumerate(ctrs):
-                                    if (sp - s0) < INTRATURN_MIN_SUBTURN_SEC or (e0 - sp) < INTRATURN_MIN_SUBTURN_SEC:
-                                        continue
-                                    if c1[k] <= INTRATURN_CHANGE_COS_THR and c2[k] <= INTRATURN_CHANGE_COS_THR:
-                                        w = max(c1[k], c2[k])
-                                        if w < best_w:
-                                            best_w = w
-                                            best_k = k
-                                if best_k >= 0:
-                                    sp_t = ctrs[best_k]
-                                    vl = _extract_embedding_for_clip(m1_scan, mono[int(s0 * TARGET_SR) : int(sp_t * TARGET_SR)], min_sec=0.45)
-                                    vr = _extract_embedding_for_clip(m1_scan, mono[int(sp_t * TARGET_SR) : int(e0 * TARGET_SR)], min_sec=0.45)
-                                    if vl is not None and vr is not None and float(np.dot(vl, vr)) <= INTRATURN_CHANGE_COS_THR:
-                                        provisional.append((ti, sp_t))
-                        finally:
-                            del m1_scan
-                            gc.collect()
-
-                        # Pass 3: Confirm whole-subturn separation on WeSpeaker ONCE
-                        if provisional:
-                            m2_conf = sherpa_onnx.SpeakerEmbeddingExtractor(
-                                sherpa_onnx.SpeakerEmbeddingExtractorConfig(
-                                    model=str(emb2_path), num_threads=max(1, min(8, int(num_threads)))
-                                )
-                            )
-                            try:
-                                for ti, sp_t in provisional:
-                                    tr = raw_turns[ti]
-                                    s0, e0 = float(tr["start_time"]), float(tr["end_time"])
-                                    vl = _extract_embedding_for_clip(m2_conf, mono[int(s0 * TARGET_SR) : int(sp_t * TARGET_SR)], min_sec=0.45)
-                                    vr = _extract_embedding_for_clip(m2_conf, mono[int(sp_t * TARGET_SR) : int(e0 * TARGET_SR)], min_sec=0.45)
-                                    if vl is not None and vr is not None and float(np.dot(vl, vr)) <= INTRATURN_CHANGE_COS_THR:
-                                        split_map[ti] = sp_t
-                            finally:
-                                del m2_conf
-                                gc.collect()
-
-                    if split_map:
-                        split_turns: List[Dict[str, Any]] = []
-                        for idx, tr in enumerate(raw_turns):
-                            if idx not in split_map:
-                                split_turns.append(tr)
-                                continue
-                            sp_t = split_map[idx]
-                            dual_stats["intraturn_splits"] += 1
-                            logger.info("Intra-turn split %.3f-%.3fs at %.3fs", tr["start_time"], tr["end_time"], sp_t)
-                            for s_sub, e_sub in ((float(tr["start_time"]), sp_t), (sp_t, float(tr["end_time"]))):
-                                clip_sub = mono[max(0, int(s_sub * TARGET_SR)) : min(len(mono), int(e_sub * TARGET_SR))]
-                                f0_sub = estimate_f0_hz(clip_sub, TARGET_SR) if len(clip_sub) >= int(0.15 * TARGET_SR) else None
-                                rms_sub = float(np.sqrt(np.mean(clip_sub * clip_sub))) if len(clip_sub) > 0 else 0.0
-                                split_turns.append(
-                                    {
-                                        "id": str(uuid.uuid4()),
-                                        "speaker_label": tr["speaker_label"],
-                                        "start_time": round(s_sub, 3),
-                                        "end_time": round(e_sub, 3),
-                                        "duration_seconds": round(e_sub - s_sub, 3),
-                                        "rms_energy": round(rms_sub, 4),
-                                        "f0_hz": round(f0_sub, 1) if f0_sub is not None else None,
-                                        "embedding": None,
-                                        "embedding_m2": None,
-                                        "is_overlap": False,
-                                        "intraturn_split": True,
-                                    }
-                                )
-                        # Extract embeddings strictly for newly split sub-turns (sequentially 1 model at a time)
-                        for key_emb, mpath in (("embedding", emb1_path), ("embedding_m2", emb2_path)):
-                            sub_ext = sherpa_onnx.SpeakerEmbeddingExtractor(
-                                sherpa_onnx.SpeakerEmbeddingExtractorConfig(
-                                    model=str(mpath), num_threads=max(1, min(8, int(num_threads)))
-                                )
-                            )
-                            try:
-                                for tr in split_turns:
-                                    if tr.get("intraturn_split") and tr.get(key_emb) is None:
-                                        i0 = max(0, int(tr["start_time"] * TARGET_SR))
-                                        i1 = min(len(mono), int(tr["end_time"] * TARGET_SR))
-                                        tr[key_emb] = _extract_embedding_for_clip(sub_ext, mono[i0:i1], min_sec=0.45)
-                            finally:
-                                del sub_ext
-                                gc.collect()
-                        raw_turns = split_turns
             except Exception as exc:
                 dual_stats["enabled"] = False
                 dual_stats["fallback_reason"] = str(exc)
                 logger.warning("WeSpeaker dual-model cross-check failed; falling back to CAM++ only: %s", exc)
+                if emb2_ext is not None:
+                    del emb2_ext
+                    emb2_ext = None
                 for tr in raw_turns:
                     tr.pop("embedding_m2", None)
         else:
             dual_stats["fallback_reason"] = "secondary_model_missing"
+
+        # Single-pass dual-model turn splitting (reuses already-loaded CAM++ & WeSpeaker sessions)
+        if dual_stats["enabled"] and emb2_ext is not None:
+            try:
+                sorted_subs = sorted(
+                    [
+                        (max(0.0, float(a)), max(0.0, float(b)))
+                        for a, b in (subtitle_intervals or [])
+                        if float(b) - float(a) >= 0.40
+                    ],
+                    key=lambda iv: (iv[0], iv[1]),
+                )
+                next_turns: List[Dict[str, Any]] = []
+                handled_by_subs: set[int] = set()
+                sub_split_counter = 0
+
+                # Build provisional dual-model cluster centroids so split sub-turns snap to real existing speakers
+                # instead of spawning orphan singleton clusters.
+                _c1_by_lbl: Dict[str, List[np.ndarray]] = defaultdict(list)
+                _c2_by_lbl: Dict[str, List[np.ndarray]] = defaultdict(list)
+                for _t in raw_turns:
+                    if _t.get("is_overlap") or _t["duration_seconds"] < 0.7:
+                        continue
+                    _lb = _t["speaker_label"]
+                    if _t.get("embedding") is not None:
+                        _c1_by_lbl[_lb].append(_t["embedding"])
+                    if _t.get("embedding_m2") is not None:
+                        _c2_by_lbl[_lb].append(_t["embedding_m2"])
+                _existing_centroids: Dict[str, Tuple[Optional[np.ndarray], Optional[np.ndarray]]] = {}
+                for _lb in set(_c1_by_lbl) | set(_c2_by_lbl):
+                    _m1 = np.mean(_c1_by_lbl[_lb], axis=0) if _c1_by_lbl.get(_lb) else None
+                    if _m1 is not None and float(np.linalg.norm(_m1)) > 1e-8:
+                        _m1 = (_m1 / float(np.linalg.norm(_m1))).astype(np.float32)
+                    _m2 = np.mean(_c2_by_lbl[_lb], axis=0) if _c2_by_lbl.get(_lb) else None
+                    if _m2 is not None and float(np.linalg.norm(_m2)) > 1e-8:
+                        _m2 = (_m2 / float(np.linalg.norm(_m2))).astype(np.float32)
+                    _existing_centroids[_lb] = (_m1, _m2)
+
+                SUBTITLE_SPLIT_COS_THR = 0.38
+                SUBTITLE_REASSIGN_COS_THR = 0.36
+
+                # Pass A: Subtitle-boundary dual-model check for turns covering >= 2 subtitle lines
+                if sorted_subs:
+                    for ti, tr in enumerate(raw_turns):
+                        if tr.get("is_overlap"):
+                            next_turns.append(tr)
+                            continue
+                        s0, e0 = float(tr["start_time"]), float(tr["end_time"])
+                        ov_subs = [
+                            (sub_a, sub_b)
+                            for sub_a, sub_b in sorted_subs
+                            if min(e0, sub_b) - max(s0, sub_a) >= 0.35
+                        ]
+                        if len(ov_subs) < 2:
+                            next_turns.append(tr)
+                            continue
+                        handled_by_subs.add(ti)
+                        line_items: List[Dict[str, Any]] = []
+                        for sub_a, sub_b in ov_subs:
+                            cs = max(0.0, sub_a)
+                            ce = max(cs + 0.05, sub_b)
+                            i0 = max(0, int(cs * TARGET_SR))
+                            i1 = min(len(mono), int(ce * TARGET_SR))
+                            clip_l = mono[i0:i1]
+                            if len(clip_l) < int(0.45 * TARGET_SR):
+                                continue
+                            v1 = _extract_embedding_for_clip(emb_extractor, clip_l, min_sec=0.45)
+                            v2 = _extract_embedding_for_clip(emb2_ext, clip_l, min_sec=0.45)
+                            f0_l = estimate_f0_hz(clip_l, TARGET_SR) if len(clip_l) >= int(0.15 * TARGET_SR) else None
+                            rms_l = float(np.sqrt(np.mean(clip_l * clip_l))) if len(clip_l) > 0 else 0.0
+                            line_items.append(
+                                {
+                                    "start_time": round(cs, 3),
+                                    "end_time": round(ce, 3),
+                                    "duration_seconds": round(ce - cs, 3),
+                                    "rms_energy": round(rms_l, 4),
+                                    "f0_hz": round(f0_l, 1) if f0_l is not None else None,
+                                    "embedding": v1,
+                                    "embedding_m2": v2,
+                                }
+                            )
+                        if len(line_items) < 2:
+                            next_turns.append(tr)
+                            continue
+                        # Group sequential subtitle lines; start a new sub-turn only when BOTH models disagree
+                        groups: List[List[Dict[str, Any]]] = [[line_items[0]]]
+                        for li in line_items[1:]:
+                            prev = groups[-1][-1]
+                            c1 = (
+                                float(np.dot(prev["embedding"], li["embedding"]))
+                                if prev["embedding"] is not None and li["embedding"] is not None
+                                else 1.0
+                            )
+                            c2 = (
+                                float(np.dot(prev["embedding_m2"], li["embedding_m2"]))
+                                if prev["embedding_m2"] is not None and li["embedding_m2"] is not None
+                                else 1.0
+                            )
+                            if c1 <= SUBTITLE_SPLIT_COS_THR and c2 <= SUBTITLE_SPLIT_COS_THR:
+                                groups.append([li])
+                            else:
+                                groups[-1].append(li)
+                        if len(groups) <= 1:
+                            next_turns.append(tr)
+                            continue
+                        dual_stats["subtitle_boundary_splits"] += len(groups) - 1
+                        dual_stats["intraturn_splits"] += len(groups) - 1
+                        logger.info(
+                            "Subtitle-boundary dual split %.3f-%.3fs -> %d sub-turns",
+                            s0,
+                            e0,
+                            len(groups),
+                        )
+                        for g_idx, grp in enumerate(groups):
+                            gs = grp[0]["start_time"]
+                            ge = grp[-1]["end_time"]
+                            clip_g = mono[max(0, int(gs * TARGET_SR)) : min(len(mono), int(ge * TARGET_SR))]
+                            f0_g = (
+                                grp[0]["f0_hz"]
+                                if len(grp) == 1
+                                else (estimate_f0_hz(clip_g, TARGET_SR) if len(clip_g) >= int(0.15 * TARGET_SR) else None)
+                            )
+                            rms_g = (
+                                grp[0]["rms_energy"]
+                                if len(grp) == 1
+                                else (float(np.sqrt(np.mean(clip_g * clip_g))) if len(clip_g) > 0 else 0.0)
+                            )
+                            v1_g = grp[0]["embedding"] if len(grp) == 1 else _extract_embedding_for_clip(emb_extractor, clip_g, min_sec=0.45)
+                            v2_g = grp[0]["embedding_m2"] if len(grp) == 1 else _extract_embedding_for_clip(emb2_ext, clip_g, min_sec=0.45)
+                            # Snap each split sub-turn to the best matching existing speaker on BOTH models
+                            best_lbl: Optional[str] = None
+                            best_score = -1.0
+                            if v1_g is not None and v2_g is not None:
+                                for _cand_lbl, (_cm1, _cm2) in _existing_centroids.items():
+                                    if _cm1 is None or _cm2 is None:
+                                        continue
+                                    _s1 = float(np.dot(v1_g, _cm1))
+                                    _s2 = float(np.dot(v2_g, _cm2))
+                                    if _s1 >= SUBTITLE_REASSIGN_COS_THR and _s2 >= SUBTITLE_REASSIGN_COS_THR:
+                                        _sc = 0.5 * (_s1 + _s2)
+                                        if _sc > best_score:
+                                            best_score = _sc
+                                            best_lbl = _cand_lbl
+                            if best_lbl is not None:
+                                sub_lbl = best_lbl
+                            elif g_idx == 0:
+                                sub_lbl = tr["speaker_label"]
+                            else:
+                                sub_split_counter += 1
+                                sub_lbl = f"SUB_{sub_split_counter:03d}"
+                            next_turns.append(
+                                {
+                                    "id": str(uuid.uuid4()),
+                                    "speaker_label": sub_lbl,
+                                    "start_time": round(gs, 3),
+                                    "end_time": round(ge, 3),
+                                    "duration_seconds": round(ge - gs, 3),
+                                    "rms_energy": round(rms_g, 4),
+                                    "f0_hz": round(f0_g, 1) if f0_g is not None else None,
+                                    "embedding": v1_g,
+                                    "embedding_m2": v2_g,
+                                    "is_overlap": False,
+                                    "intraturn_split": True,
+                                }
+                            )
+                    raw_turns = next_turns
+
+                # Pass B: Sliding-window fallback only on long turns NOT already checked via subtitles
+                def _scan_windows_for_turn(s_t: float, e_t: float) -> Tuple[List[Tuple[float, float]], List[float]]:
+                    ivs: List[Tuple[float, float]] = []
+                    ctrs: List[float] = []
+                    cur_t = s_t + INTRATURN_WIN_SEC * 0.5
+                    while cur_t <= e_t - INTRATURN_WIN_SEC * 0.5 + 1e-6:
+                        ivs.append((max(s_t, cur_t - INTRATURN_WIN_SEC * 0.5), min(e_t, cur_t + INTRATURN_WIN_SEC * 0.5)))
+                        ctrs.append(round(cur_t, 3))
+                        cur_t += INTRATURN_HOP_SEC
+                    return ivs, ctrs
+
+                def _dip_curve(ext_obj: Any, ivs: List[Tuple[float, float]]) -> List[float]:
+                    vs = [
+                        _extract_embedding_for_clip(ext_obj, mono[int(s * TARGET_SR) : int(e * TARGET_SR)], min_sec=0.35)
+                        for s, e in ivs
+                    ]
+                    out_c: List[float] = []
+                    for k in range(len(vs)):
+                        li, ri = max(0, k - 2), min(len(vs) - 1, k + 2)
+                        if li == ri or vs[li] is None or vs[ri] is None:
+                            out_c.append(1.0)
+                        else:
+                            out_c.append(round(float(np.dot(vs[li], vs[ri])), 3))
+                    return out_c
+
+                split_map: Dict[int, float] = {}
+                for ti, tr in enumerate(raw_turns):
+                    if tr.get("intraturn_split") or tr.get("is_overlap"):
+                        continue
+                    if ti in handled_by_subs and not sorted_subs:
+                        continue
+                    if sorted_subs:
+                        s0_chk, e0_chk = float(tr["start_time"]), float(tr["end_time"])
+                        ov_cnt = sum(
+                            1
+                            for sub_a, sub_b in sorted_subs
+                            if min(e0_chk, sub_b) - max(s0_chk, sub_a) >= 0.35
+                        )
+                        if ov_cnt >= 2:
+                            continue
+                    if tr["duration_seconds"] < INTRATURN_MIN_SEC:
+                        continue
+                    s0, e0 = float(tr["start_time"]), float(tr["end_time"])
+                    ivs, ctrs = _scan_windows_for_turn(s0, e0)
+                    if len(ivs) < 3:
+                        continue
+                    c2 = _dip_curve(emb2_ext, ivs)
+                    if min(c2) > INTRATURN_CHANGE_COS_THR:
+                        continue
+                    c1 = _dip_curve(emb_extractor, ivs)
+                    best_k, best_w = -1, 2.0
+                    for k, sp in enumerate(ctrs):
+                        if (sp - s0) < INTRATURN_MIN_SUBTURN_SEC or (e0 - sp) < INTRATURN_MIN_SUBTURN_SEC:
+                            continue
+                        if c1[k] <= INTRATURN_CHANGE_COS_THR and c2[k] <= INTRATURN_CHANGE_COS_THR:
+                            w = max(c1[k], c2[k])
+                            if w < best_w:
+                                best_w = w
+                                best_k = k
+                    if best_k >= 0:
+                        sp_t = ctrs[best_k]
+                        v1l = _extract_embedding_for_clip(emb_extractor, mono[int(s0 * TARGET_SR) : int(sp_t * TARGET_SR)], min_sec=0.45)
+                        v1r = _extract_embedding_for_clip(emb_extractor, mono[int(sp_t * TARGET_SR) : int(e0 * TARGET_SR)], min_sec=0.45)
+                        if v1l is None or v1r is None or float(np.dot(v1l, v1r)) > INTRATURN_CHANGE_COS_THR:
+                            continue
+                        v2l = _extract_embedding_for_clip(emb2_ext, mono[int(s0 * TARGET_SR) : int(sp_t * TARGET_SR)], min_sec=0.45)
+                        v2r = _extract_embedding_for_clip(emb2_ext, mono[int(sp_t * TARGET_SR) : int(e0 * TARGET_SR)], min_sec=0.45)
+                        if v2l is not None and v2r is not None and float(np.dot(v2l, v2r)) <= INTRATURN_CHANGE_COS_THR:
+                            split_map[ti] = sp_t
+
+                if split_map:
+                    split_turns: List[Dict[str, Any]] = []
+                    for idx, tr in enumerate(raw_turns):
+                        if idx not in split_map:
+                            split_turns.append(tr)
+                            continue
+                        sp_t = split_map[idx]
+                        dual_stats["intraturn_splits"] += 1
+                        logger.info("Intra-turn split %.3f-%.3fs at %.3fs", tr["start_time"], tr["end_time"], sp_t)
+                        for s_sub, e_sub in ((float(tr["start_time"]), sp_t), (sp_t, float(tr["end_time"]))):
+                            clip_sub = mono[max(0, int(s_sub * TARGET_SR)) : min(len(mono), int(e_sub * TARGET_SR))]
+                            f0_sub = estimate_f0_hz(clip_sub, TARGET_SR) if len(clip_sub) >= int(0.15 * TARGET_SR) else None
+                            rms_sub = float(np.sqrt(np.mean(clip_sub * clip_sub))) if len(clip_sub) > 0 else 0.0
+                            split_turns.append(
+                                {
+                                    "id": str(uuid.uuid4()),
+                                    "speaker_label": tr["speaker_label"],
+                                    "start_time": round(s_sub, 3),
+                                    "end_time": round(e_sub, 3),
+                                    "duration_seconds": round(e_sub - s_sub, 3),
+                                    "rms_energy": round(rms_sub, 4),
+                                    "f0_hz": round(f0_sub, 1) if f0_sub is not None else None,
+                                    "embedding": _extract_embedding_for_clip(emb_extractor, clip_sub, min_sec=0.45),
+                                    "embedding_m2": _extract_embedding_for_clip(emb2_ext, clip_sub, min_sec=0.45),
+                                    "is_overlap": False,
+                                    "intraturn_split": True,
+                                }
+                            )
+                    raw_turns = split_turns
+            except Exception as exc:
+                logger.warning("Single-pass dual-model turn splitting failed safely: %s", exc)
+                dual_stats["fallback_reason"] = f"split_error: {exc}"
+        if emb2_ext is not None:
+            del emb2_ext
+        del emb_extractor
+        gc.collect()
+
+        # Optional lightweight MIT ECAPA-TDNN Q8 voice gender classification (~15 MB, CPU ONNX)
+        # Runs once on non-overlap clips >= 0.40s while mono audio is still in memory.
+        gender_model_used = False
+        gender_path = Path(model_info.get("gender_model_path") or "")
+        if model_info.get("gender_model_ready") and gender_path.is_file():
+            try:
+                ort = importlib.import_module("onnxruntime")
+                g_sess = ort.InferenceSession(str(gender_path), providers=["CPUExecutionProvider"])
+                g_in = g_sess.get_inputs()[0].name
+                for tr in raw_turns:
+                    if tr.get("is_overlap"):
+                        continue
+                    i0 = max(0, int(tr["start_time"] * TARGET_SR))
+                    i1 = min(len(mono), int(tr["end_time"] * TARGET_SR))
+                    clip_g = mono[i0:i1]
+                    if len(clip_g) < int(0.40 * TARGET_SR):
+                        continue
+                    logits = g_sess.run(None, {g_in: clip_g.reshape(1, -1).astype(np.float32)})[0][0]
+                    ex = np.exp(logits - np.max(logits))
+                    probs = ex / np.sum(ex)
+                    tr["gender_p_female"] = round(float(probs[1]), 4)
+                del g_sess
+                gc.collect()
+                gender_model_used = True
+            except Exception as exc:
+                logger.warning("ECAPA-TDNN Q8 gender classifier skipped safely (falling back to F0): %s", exc)
+        dual_stats["gender_model_used"] = gender_model_used
 
         del mono
         gc.collect()
@@ -1359,7 +1575,20 @@ def run_audio_diarization(
             tot_sec = round(sum(t["duration_seconds"] for t in spk_turns), 2)
             f0s = [t["f0_hz"] for t in spk_turns if t["f0_hz"] is not None]
             f0_med = round(float(np.median(f0s)), 1) if f0s else None
-            v_group, pitch_band, v_conf = estimate_vocal_group(f0_med)
+            # Single gender source: when ECAPA-TDNN Q8 ran and produced predictions for this speaker,
+            # use ONLY ECAPA-TDNN Q8 (never mix with raw F0). Fall back to F0 only if model is absent/failed.
+            g_probs = [float(t["gender_p_female"]) for t in spk_turns if t.get("gender_p_female") is not None]
+            _, pitch_band, f0_v_conf = estimate_vocal_group(f0_med)
+            if gender_model_used and g_probs:
+                g_med = float(np.median(g_probs))
+                if g_med >= 0.50:
+                    v_group = "female_like"
+                    v_conf = round(g_med, 3)
+                else:
+                    v_group = "male_like"
+                    v_conf = round(1.0 - g_med, 3)
+            else:
+                v_group, pitch_band, v_conf = estimate_vocal_group(f0_med)
 
             spk_uuid = matched_uuids.get(lbl) or str(uuid.uuid4())
             label_to_uuid[lbl] = spk_uuid

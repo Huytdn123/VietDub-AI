@@ -652,37 +652,66 @@ export function SpeakerManagementPanel({
                         >
                           <Play className="h-3 w-3" /> Mẫu gốc ({activeClip.duration_seconds.toFixed(1)}s)
                         </Button>
-                        {clips.length > 1 && (
-                          <Select
-                            className="h-7 w-32 text-[11px] shrink-0 font-mono"
-                            value={String(clipIdx)}
-                            onChange={(e) =>
-                              setClipIdxByUuid((prev) => ({ ...prev, [sp.speaker_uuid]: Number(e.target.value) }))
-                            }
-                            aria-label="Chọn câu mẫu khác"
-                          >
-                            {clips.map((c, idx) => {
-                              // Match clip time range against Step 2 subtitle segments for exact #index sync
-                              let bestSeg: DubbingSegment | undefined
-                              let bestOv = 0
-                              for (const g of segments) {
+                        {(() => {
+                          const formatClipLabel = (
+                            c: { start_time: number; end_time: number },
+                            fallbackIdx: number
+                          ): { label: string; title: string } => {
+                            const overlapping = segments
+                              .filter((g) => {
                                 const gs = g.start_ms / 1000
                                 const ge = g.end_ms / 1000
-                                const ov = Math.min(c.end_time, ge) - Math.max(c.start_time, gs)
-                                if (ov > bestOv) {
-                                  bestOv = ov
-                                  bestSeg = g
-                                }
+                                return Math.min(c.end_time, ge) - Math.max(c.start_time, gs) > 0.05
+                              })
+                              .sort((a, b) => a.segment_index - b.segment_index)
+                            const sameSpk = overlapping.filter((g) => g.speaker_uuid === sp.speaker_uuid)
+                            const picked = sameSpk.length > 0 ? sameSpk : overlapping
+                            if (picked.length > 0) {
+                              const first = picked[0]
+                              const last = picked[picked.length - 1]
+                              const num =
+                                first.segment_index === last.segment_index
+                                  ? `#${first.segment_index}`
+                                  : `#${first.segment_index}–#${last.segment_index}`
+                              const ts = formatTimecode(first.start_ms / 1000).slice(0, 8)
+                              return {
+                                label: `${num} (${ts})`,
+                                title: picked.map((g) => `#${g.segment_index}: ${g.translated_text || ''}`).join(' | '),
                               }
-                              const numLabel = bestSeg ? `#${bestSeg.segment_index}` : `#${idx + 1}`
-                              return (
-                                <option key={c.turn_id} value={String(idx)}>
-                                  {numLabel} ({formatTimecode(c.start_time).slice(0, 8)})
-                                </option>
-                              )
-                            })}
-                          </Select>
-                        )}
+                            }
+                            return {
+                              label: `#${fallbackIdx + 1} (${formatTimecode(c.start_time).slice(0, 8)})`,
+                              title: '',
+                            }
+                          }
+                          if (clips.length > 1) {
+                            return (
+                              <Select
+                                className="h-7 w-36 text-[11px] shrink-0 font-mono"
+                                value={String(clipIdx)}
+                                onChange={(e) =>
+                                  setClipIdxByUuid((prev) => ({ ...prev, [sp.speaker_uuid]: Number(e.target.value) }))
+                                }
+                                aria-label="Chọn câu mẫu khác"
+                              >
+                                {clips.map((c, idx) => (
+                                  <option key={c.turn_id} value={String(idx)}>
+                                    {formatClipLabel(c, idx).label}
+                                  </option>
+                                ))}
+                              </Select>
+                            )
+                          }
+                          const info = formatClipLabel(activeClip, 0)
+                          return (
+                            <span
+                              className="inline-flex items-center h-7 px-2.5 rounded-lg bg-[#141C2B] border border-[#2A3347] text-[11px] font-mono text-[#AEB8CC] shrink-0"
+                              title={info.title}
+                            >
+                              {info.label}
+                            </span>
+                          )
+                        })()}
                       </>
                     )}
                   </div>

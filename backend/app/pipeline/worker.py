@@ -985,6 +985,8 @@ class JobManager:
                 trans = (getattr(cue, "translated_text", "") or "").strip()
                 if not orig and not trans:
                     continue
+                if is_credit_or_metadata_line(orig, trans):
+                    continue
                 cue_bbox = getattr(cue, "bbox", None)
                 db.add(
                     SubtitleSegment(
@@ -1081,6 +1083,8 @@ class JobManager:
             for cue in cues:
                 orig = (getattr(cue, "original_text", None) or getattr(cue, "text", "") or "").strip()
                 if not orig:
+                    continue
+                if is_credit_or_metadata_line(orig):
                     continue
                 st_s = round(max(0.0, float(cue.start_seconds)), 3)
                 en_s = round(max(st_s + 0.1, float(cue.end_seconds)), 3)

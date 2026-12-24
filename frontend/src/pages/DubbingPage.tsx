@@ -419,6 +419,7 @@ export function DubbingPage() {
         setExportResult(null)
       }
       refetchDubState()
+      void qc.invalidateQueries({ queryKey: ['dubbing-summary', activeProjectId] })
       const cacheNote =
         res.preserved_shared_cache > 0
           ? ` (giữ ${res.preserved_shared_cache} file cache dùng chung với chế độ "${otherLabel}")`

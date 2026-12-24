@@ -175,10 +175,25 @@ class SpeakerJobManager:
                 payload = _serialize_speaker_job(job)
             job_event_bus.publish(job_id, "speaker_progress", payload)
 
+            with session_scope() as db:
+                dp = db.get(DubbingProject, dp_id)
+                sub_intervals: List[tuple[float, float]] = []
+                if dp:
+                    from app.models import SubtitleSegment
+                    q = select(SubtitleSegment.start_seconds, SubtitleSegment.end_seconds).where(
+                        SubtitleSegment.project_id == project_id
+                    )
+                    if dp.track_id:
+                        q = q.where(SubtitleSegment.track_id == dp.track_id)
+                    for s_sec, e_sec in db.execute(q.order_by(SubtitleSegment.start_seconds)).all():
+                        if e_sec > s_sec:
+                            sub_intervals.append((float(s_sec), float(e_sec)))
+
             diar = run_audio_diarization(
                 source_audio_path=audio_src,
                 audio_stream_index=int(stream_idx) if stream_idx is not None else None,
                 existing_anchor_embeddings=existing_anchors,
+                subtitle_intervals=sub_intervals,
                 cluster_threshold=threshold,
                 num_threads=4,
                 progress_cb=lambda pct, msg: self._update(job_id, progress=pct, message=msg),

@@ -613,17 +613,18 @@ def get_project_dubbing_summary(
             mix_cfg.update(parsed_mix)
     except Exception:
         pass
-    single_p = get_mode_mixed_path(dp, "single_voice")
-    multi_p = get_mode_mixed_path(dp, "multi_speaker")
-    active_p = single_p if target_mode == "single_voice" else multi_p
-    mixed_available = bool(has_any_dubbed_audio and active_p is not None and active_p.is_file())
+    single_summary = summarize_mode_state(db, dp, "single_voice")
+    multi_summary = summarize_mode_state(db, dp, "multi_speaker")
+    single_avail = bool(single_summary["mixed_audio_available"])
+    multi_avail = bool(multi_summary["mixed_audio_available"])
+    mixed_available = single_avail if target_mode == "single_voice" else multi_avail
     return {
         "exists": True,
         "mode": target_mode,
         "has_any_dubbed_audio": has_any_dubbed_audio,
         "mixed_audio_available": mixed_available,
-        "mixed_single_audio_available": bool(single_p is not None and single_p.is_file()),
-        "mixed_multi_audio_available": bool(multi_p is not None and multi_p.is_file()),
+        "mixed_single_audio_available": single_avail,
+        "mixed_multi_audio_available": multi_avail,
         "source_mode": str(mix_cfg.get("source_mode") or "vocal_removed_bg"),
         "counts": counts,
         "dubbed_subtitle_segment_ids": dubbed_subtitle_segment_ids,

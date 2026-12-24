@@ -742,6 +742,13 @@ def recommend_voices_for_project(
             lines_with_dur,
             fallback_f0_hz=sp.f0_median_hz,
         )
+        # Single gender source: trust ECAPA-TDNN Q8 vocal_group persisted on the speaker
+        # instead of letting raw F0 overwrite it.
+        if sp.vocal_group in ("male_like", "female_like"):
+            profile["vocal_group"] = sp.vocal_group
+            if sp.vocal_group_confidence is not None:
+                profile["vocal_group_confidence"] = float(sp.vocal_group_confidence)
+            profile["gender_source"] = "ecapa_q8"
         tx_hints = analyze_transcript_hints([t for t, _ in lines_with_dur])
         is_primary = (idx < 3) or ((sp.total_speech_seconds or 0.0) / total_speech_all >= 0.15)
 
@@ -795,9 +802,23 @@ def recommend_voices_for_project(
 
         locked = bool(getattr(sp, "voice_locked", False))
         applied_now = False
-        if apply_to_unlocked and not locked and rec_vid:
+        cur_gender = None
+        if sp.voice_id:
+            for _v in voices:
+                if str(_v.get("voice_id")) == sp.voice_id:
+                    cur_gender = str(_v.get("gender") or "").lower()
+                    break
+        target_vg = profile.get("vocal_group")
+        gender_mismatch = (
+            (target_vg == "male_like" and cur_gender == "female")
+            or (target_vg == "female_like" and cur_gender == "male")
+        )
+        if apply_to_unlocked and not locked and rec_vid and (not sp.voice_id or gender_mismatch):
             sp.voice_id = rec_vid
             applied_now = True
+        elif apply_to_unlocked and not locked and rec_vid:
+            # Keep existing compatible voice to avoid needless churn
+            sp.voice_id = rec_vid if sp.voice_id == rec_vid else sp.voice_id
 
         recommendations.append(
             {

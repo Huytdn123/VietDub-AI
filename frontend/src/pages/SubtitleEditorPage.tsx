@@ -589,7 +589,7 @@ export function SubtitleEditorPage() {
     } else {
       audio.pause()
     }
-  }, [dubDemoActive, dubMixedAvailable, isPlaying, currentTime, volumePct, isMuted])
+  }, [dubDemoActive, dubMixedAvailable, effectiveDubPreviewMode, isPlaying, currentTime, volumePct, isMuted])
 
   const isBurnedInOcrProject = useMemo(
     () =>
@@ -1770,31 +1770,29 @@ export function SubtitleEditorPage() {
               </Button>
               {dubMixedAvailable && (
                 <>
-                  <Button
-                    size="sm"
-                    variant={dubDemoActive ? 'primary' : 'outline'}
-                    onClick={() => setDubDemoActive((v) => !v)}
-                    title="Phát bản lồng tiếng Local TTS thay cho âm thanh gốc của video"
-                  >
-                    <Volume2 className="h-3.5 w-3.5" />
-                    {dubDemoActive
-                      ? `Đang phát: ${effectiveDubPreviewMode === 'multi_speaker' ? 'Đa giọng' : '1 giọng'}`
-                      : `Nghe lồng tiếng${hasSingleDub && hasMultiDub ? '' : hasMultiDub ? ' (Đa giọng)' : ' (1 giọng)'}`}
-                  </Button>
-                  {hasSingleDub && hasMultiDub && (
-                    <Select
-                      className="h-8 w-32 text-[11px]"
-                      value={effectiveDubPreviewMode}
-                      onChange={(e) => {
-                        setDubPreviewMode(e.target.value as 'single_voice' | 'multi_speaker')
+                  <Select
+                    className={`h-8 w-44 text-[11px] font-medium ${
+                      dubDemoActive
+                        ? 'border-blue-500/70 bg-blue-500/15 text-blue-200'
+                        : ''
+                    }`}
+                    value={dubDemoActive ? effectiveDubPreviewMode : 'off'}
+                    onChange={(e) => {
+                      const val = e.target.value
+                      if (val === 'off') {
+                        setDubDemoActive(false)
+                      } else {
+                        setDubPreviewMode(val as 'single_voice' | 'multi_speaker')
+                        setDubDemoActive(true)
                         setDubAudioBust(Date.now())
-                      }}
-                      title="Chọn bản lồng tiếng để nghe thử"
-                    >
-                      <option value="single_voice">1 giọng</option>
-                      <option value="multi_speaker">Đa giọng</option>
-                    </Select>
-                  )}
+                      }
+                    }}
+                    title="Chọn nguồn âm thanh phát thử: âm thanh gốc hoặc bản lồng tiếng đã trộn"
+                  >
+                    <option value="off">Âm thanh gốc</option>
+                    {hasSingleDub && <option value="single_voice">Lồng tiếng: 1 giọng</option>}
+                    {hasMultiDub && <option value="multi_speaker">Lồng tiếng: Đa giọng</option>}
+                  </Select>
                   {dubSourceMode === 'original_ducking' && (
                     <Button
                       size="sm"

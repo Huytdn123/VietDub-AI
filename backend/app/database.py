@@ -421,7 +421,8 @@ def _ensure_column_migrations(engine: Engine) -> None:
             for dp_id, _proj_id, raw_mix, raw_single in legacy_dps:
                 if raw_mix and not raw_single:
                     src_p = _Path(raw_mix)
-                    if src_p.is_file():
+                    # Never copy a multi-speaker mix into single_voice!
+                    if src_p.is_file() and src_p.name != "mixed_multi.m4a":
                         single_p = src_p.parent / "mixed_single.m4a"
                         if not single_p.is_file():
                             try:

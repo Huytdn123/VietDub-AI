@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.models import (
     DubbingProject,
     DubbingSegment,
+    DubbingSegmentState,
     DubbingSpeaker,
     MediaFile,
     SpeakerCorrection,
@@ -128,6 +129,89 @@ def clear_project_speakers_for_fresh_analysis(db: Session, dp: DubbingProject) -
     ).all():
         sub.speaker_id = None
     db.flush()
+
+
+def _prune_empty_speakers(db: Session, dp_id: str) -> int:
+    """Automatically delete non-protected speakers that have 0 mapped subtitle/dubbing segments."""
+    used_uuids = {
+        su
+        for (su,) in db.execute(
+            select(DubbingSegment.speaker_uuid).where(
+                DubbingSegment.dubbing_project_id == dp_id,
+                DubbingSegment.speaker_uuid.is_not(None),
+            )
+        ).all()
+    }
+    candidates = list(
+        db.scalars(
+            select(DubbingSpeaker).where(
+                DubbingSpeaker.dubbing_project_id == dp_id,
+                DubbingSpeaker.status != "merged",
+            )
+        ).all()
+    )
+    removed = 0
+    for sp in candidates:
+        if sp.speaker_key in {"default_speaker", "SPEAKER_00"}:
+            continue
+        if sp.speaker_uuid in used_uuids:
+            continue
+        db.execute(
+            delete(SpeakerEmbedding).where(
+                SpeakerEmbedding.dubbing_project_id == dp_id,
+                SpeakerEmbedding.speaker_uuid == sp.speaker_uuid,
+            )
+        )
+        for tr in db.scalars(
+            select(SpeakerSegment).where(
+                SpeakerSegment.dubbing_project_id == dp_id,
+                SpeakerSegment.speaker_uuid == sp.speaker_uuid,
+            )
+        ).all():
+            tr.speaker_uuid = None
+            tr.speaker_id = None
+        db.delete(sp)
+        removed += 1
+    if removed:
+        db.flush()
+        # Compact numbering so active speakers never leave gaps (SPEAKER_01..N)
+        rem_spks = list(
+            db.scalars(
+                select(DubbingSpeaker)
+                .where(
+                    DubbingSpeaker.dubbing_project_id == dp_id,
+                    DubbingSpeaker.status != "merged",
+                    DubbingSpeaker.speaker_key != "default_speaker",
+                )
+                .order_by(DubbingSpeaker.speaker_key)
+            ).all()
+        )
+        key_remap: Dict[str, str] = {}
+        next_idx = 1
+        for sp in rem_spks:
+            if sp.speaker_key == "SPEAKER_00":
+                continue
+            new_key = f"SPEAKER_{next_idx:02d}"
+            if sp.speaker_key != new_key:
+                key_remap[sp.speaker_key] = new_key
+                sp.speaker_key = new_key
+                if sp.display_name.startswith("Người nói "):
+                    sp.display_name = f"Người nói {next_idx:02d}"
+            next_idx += 1
+        if key_remap:
+            dp_row = db.get(DubbingProject, dp_id)
+            for seg in db.scalars(select(DubbingSegment).where(DubbingSegment.dubbing_project_id == dp_id)).all():
+                if seg.speaker_id in key_remap:
+                    seg.speaker_id = key_remap[seg.speaker_id]
+            for tr in db.scalars(select(SpeakerSegment).where(SpeakerSegment.dubbing_project_id == dp_id)).all():
+                if tr.speaker_id in key_remap:
+                    tr.speaker_id = key_remap[tr.speaker_id]
+            if dp_row is not None:
+                for sub in db.scalars(select(SubtitleSegment).where(SubtitleSegment.project_id == dp_row.project_id)).all():
+                    if sub.speaker_id in key_remap:
+                        sub.speaker_id = key_remap[sub.speaker_id]
+            db.flush()
+    return removed
 
 
 def persist_diarization_result(
@@ -360,13 +444,29 @@ def persist_diarization_result(
     # Also make sure persist_diarization_result picks speaker #0 display name safely without collisions
     db.flush()
     replayed = replay_corrections(db, dp.id)
+    pruned = _prune_empty_speakers(db, dp.id)
+    if pruned:
+        active_uuids_now = {
+            s.speaker_uuid
+            for s in db.scalars(
+                select(DubbingSpeaker).where(
+                    DubbingSpeaker.dubbing_project_id == dp.id,
+                    DubbingSpeaker.status != "merged",
+                )
+            ).all()
+        }
+        active_by_uuid = {k: v for k, v in active_by_uuid.items() if k in active_uuids_now}
     try:
         from app.services.voice_recommender import recommend_voices_for_project
         recommend_voices_for_project(db, dp.project_id, apply_to_unlocked=auto_assign_voices)
     except Exception:
         pass
-    # Final distinct-voice sweep across all unlocked AI speakers (excluding SPEAKER_00)
+    # Final distinct-voice & gender-alignment sweep across all unlocked AI speakers (excluding SPEAKER_00)
     if auto_assign_voices:
+        from app.providers.tts.voice_registry import list_all_voices
+        _vres = list_all_voices(db, project_id=dp.project_id)
+        _vlist = _vres.get("voices", []) if isinstance(_vres, dict) else list(_vres)
+        _vg_map = {str(v.get("voice_id")): str(v.get("gender") or "").lower() for v in _vlist}
         seen_v: set[str] = {narrator_spk.voice_id}
         for sp in active_by_uuid.values():
             if sp.speaker_key != "SPEAKER_00" and getattr(sp, "voice_locked", False) and sp.voice_id:
@@ -374,8 +474,18 @@ def persist_diarization_result(
         for sp in sorted(active_by_uuid.values(), key=lambda x: x.speaker_key):
             if sp.speaker_key == "SPEAKER_00" or getattr(sp, "voice_locked", False):
                 continue
-            if not sp.voice_id or sp.voice_id in seen_v:
-                sp.voice_id = _pick_unused_voice(db, dp, seen_v, fallback=sp.voice_id or "Hải Đăng")
+            want_g = "female" if sp.vocal_group == "female_like" else ("male" if sp.vocal_group == "male_like" else None)
+            cur_g = _vg_map.get(sp.voice_id or "")
+            bad_gender = bool(want_g and cur_g and cur_g != want_g)
+            if not sp.voice_id or sp.voice_id in seen_v or bad_gender:
+                if want_g:
+                    cands = [str(v.get("voice_id")) for v in _vlist if str(v.get("gender") or "").lower() == want_g and str(v.get("voice_id")) not in seen_v and str(v.get("voice_id")) != NARRATOR_VOICE_ID]
+                    if cands:
+                        sp.voice_id = cands[0]
+                    elif not sp.voice_id or sp.voice_id in seen_v:
+                        sp.voice_id = _pick_unused_voice(db, dp, seen_v, fallback=sp.voice_id or "Hải Đăng")
+                else:
+                    sp.voice_id = _pick_unused_voice(db, dp, seen_v, fallback=sp.voice_id or "Hải Đăng")
             seen_v.add(sp.voice_id)
     _apply_voice_priority_all(db, dp)
     sync_subtitles_to_dubbing(db, dp)
@@ -394,10 +504,41 @@ def _apply_voice_priority_all(db: Session, dp: DubbingProject) -> None:
         for sp in db.scalars(select(DubbingSpeaker).where(DubbingSpeaker.dubbing_project_id == dp.id)).all()
     }
     segs = db.scalars(select(DubbingSegment).where(DubbingSegment.dubbing_project_id == dp.id)).all()
+    multi_states_by_sub = {
+        st.subtitle_segment_id: st
+        for st in db.scalars(
+            select(DubbingSegmentState).where(
+                DubbingSegmentState.dubbing_project_id == dp.id,
+                DubbingSegmentState.mode == "multi_speaker",
+            )
+        ).all()
+    }
     for seg in segs:
         sp = speakers_by_uuid.get(seg.speaker_uuid) if seg.speaker_uuid else None
         eff_voice, _ = resolve_effective_voice(seg, sp, dp)
         seg.voice_id = eff_voice
+        st = multi_states_by_sub.get(seg.subtitle_segment_id)
+        if st is not None:
+            if st.voice_id != eff_voice:
+                st.voice_id = eff_voice
+                # Invalidate stale audio/cache so Step 2 matches Step 1 immediately
+                if st.synced_audio_path:
+                    try:
+                        p = Path(st.synced_audio_path)
+                        if p.is_file():
+                            p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                st.synced_audio_path = None
+                st.audio_asset_path = None
+                st.cache_key = None
+                st.audio_duration_ms = None
+                st.effective_start_ms = None
+                st.effective_end_ms = None
+                st.sync_warning = None
+                st.error_message = None
+                if st.generation_status != "SKIPPED":
+                    st.generation_status = "PENDING"
     db.flush()
 
 
@@ -816,6 +957,7 @@ def assign_segment_speaker(
     eff_voice, _ = resolve_effective_voice(seg, sp, dp)
     seg.voice_id = eff_voice
     db.flush()
+    _prune_empty_speakers(db, dp.id)
     after = _snapshot_project_state(db, dp.id)
     _record_correction(
         db,
