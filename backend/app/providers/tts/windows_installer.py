@@ -192,7 +192,10 @@ def is_engine_model_cached(engine_id: str, cache_root: Path, precision: str = "i
         repo_dir = hub_dir / "models--pnnbao-ump--VieNeu-TTS-v3-Turbo" / "snapshots"
         if repo_dir.is_dir():
             has_backbone = any((snap / sub / "vieneu_backbone_shared.data").is_file() for snap in repo_dir.iterdir() if snap.is_dir())
-            has_codec = (hub_dir / "models--OpenMOSS-Team--MOSS-Audio-Tokenizer-Nano" / "snapshots").is_dir()
+            has_codec = (
+                (hub_dir / "models--OpenMOSS-Team--MOSS-Audio-Tokenizer-Nano-ONNX" / "snapshots").is_dir()
+                or (hub_dir / "models--OpenMOSS-Team--MOSS-Audio-Tokenizer-Nano" / "snapshots").is_dir()
+            )
             cached = has_backbone and has_codec
     with _CACHE_LOCK:
         _MODEL_CACHED_CACHE[key] = (now, cached)
@@ -211,7 +214,11 @@ def get_engine_cache_size_mb(engine_id: str, cache_root: Path, *, force_refresh:
     if engine_id == "vieneu":
         size_mb = _repo_cache_size_mb(
             cache_root,
-            ["pnnbao-ump/VieNeu-TTS-v3-Turbo", "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano"],
+            [
+                "pnnbao-ump/VieNeu-TTS-v3-Turbo",
+                "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX",
+                "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano",
+            ],
         )
     with _CACHE_LOCK:
         _CACHE_SIZE_CACHE[key] = (now, size_mb)

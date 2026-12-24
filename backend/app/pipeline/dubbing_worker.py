@@ -48,8 +48,11 @@ from app.services.dubbing_service import (
     sync_subtitles_to_dubbing,
 )
 from app.services.log_service import add_processing_log
+from app.pipeline.text_filters import CREDIT_SKIP_REASON, is_credit_or_metadata_line
 from app.services.prosody_service import (
     analyze_project_prosody,
+    clean_text_for_tts,
+    get_emotion_db_offset,
     parse_segment_prosody,
     prosody_cache_signature,
 )
@@ -494,6 +497,11 @@ class DubbingJobManager:
                     if st:
                         st.generation_status = "SKIPPED"
                     continue
+                if not target_seg_ids and is_credit_or_metadata_line(s.source_text, s.translated_text):
+                    if st:
+                        st.generation_status = "SKIPPED"
+                        st.sync_warning = CREDIT_SKIP_REASON
+                    continue
                 if not target_seg_ids and st and st.generation_status == "SKIPPED":
                     continue
                 if target_seg_ids and s.id not in target_seg_ids:
@@ -803,11 +811,12 @@ class DubbingJobManager:
                     pass
                 expressive_seg = bool(mix_cfg_seg.get("expressive_mode", True))
                 prosody_seg = parse_segment_prosody(seg.prosody_json, seg.translated_text) if expressive_seg else {}
-                text_to_speak = (
+                raw_speak = (
                     str(prosody_seg.get("spoken_text") or seg.translated_text)
                     if expressive_seg
                     else seg.translated_text
                 )
+                text_to_speak = clean_text_for_tts(raw_speak) or seg.translated_text
                 prov_id = seg_state.provider if seg_state else seg.provider
                 voice_id = seg_state.voice_id if seg_state else seg.voice_id
                 style = str(prosody_seg.get("style") or (seg_state.style if seg_state else seg.style)) if expressive_seg else (seg_state.style if seg_state else seg.style)
@@ -815,7 +824,12 @@ class DubbingJobManager:
                 start_ms = seg.start_ms
                 end_ms = seg.end_ms
                 rate_locked = seg_state.rate_locked if seg_state else seg.rate_locked
-                playback_rate = seg_state.playback_rate if seg_state else seg.playback_rate
+                # IMPORTANT: Never compound a previous auto-adjusted playback_rate with delivery_rate!
+                base_rate = (
+                    float(seg_state.playback_rate if seg_state else seg.playback_rate)
+                    if rate_locked
+                    else float(dp.default_speech_rate or 1.0)
+                )
                 pitch_semitones = float(prosody_seg.get("pitch_semitones", 0.0)) if expressive_seg else 0.0
                 delivery_rate = float(prosody_seg.get("delivery_rate", 1.0)) if (expressive_seg and not rate_locked) else 1.0
                 lang = dp.language_code or "vi"
@@ -858,7 +872,7 @@ class DubbingJobManager:
                         voice_id=voice_exec["voice_id"],
                         reference_audio_path=voice_exec.get("reference_audio_path"),
                         language=lang,
-                        speed=playback_rate,
+                        speed=base_rate,
                         style=style,
                         precision=precision,
                         extra_params={
@@ -923,7 +937,7 @@ class DubbingJobManager:
 
             # Synchronize audio to subtitle window (ffprobe + <=1.25x formant-preserved rubberband + prosody)
             try:
-                eff_req_rate = max(0.75, min(1.5, playback_rate * delivery_rate))
+                eff_req_rate = max(0.75, min(max_auto_speed, base_rate * delivery_rate))
                 sync_meta = sync_segment_audio(
                     cache_wav,
                     synced_wav,
@@ -1122,14 +1136,13 @@ class DubbingJobManager:
                     prev_mix_end_ms = seg_start_ms + dur_ms
                     total_ms = max(total_ms, prev_mix_end_ms + 300)
                     p_mix = parse_segment_prosody(s.prosody_json, s.translated_text) if expressive_mix else {}
-                    raw_e = float(p_mix.get("energy_gain", 1.0)) if expressive_mix else 1.0
-                    # Keep expressive dynamics subtle so dialogue loudness stays even across sentences & voices
-                    e_gain = max(0.95, min(1.05, raw_e))
+                    emo_db = get_emotion_db_offset(p_mix) if expressive_mix else 0.0
                     items.append(
                         {
                             "path": str(wav_cand),
                             "start_ms": seg_start_ms,
-                            "volume": max(0.0, min(2.5, float(st.volume or 1.0) * e_gain)),
+                            "volume": max(0.0, min(2.5, float(st.volume or 1.0))),
+                            "emotion_db": emo_db,
                         }
                     )
 

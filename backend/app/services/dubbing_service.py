@@ -24,6 +24,7 @@ from app.models import (
 from app.providers.tts import DEFAULT_LOCAL_TTS_ENGINE, DEFAULT_LOCAL_TTS_PRECISION, get_tts_provider
 from app.providers.tts.voice_registry import resolve_project_dubbing_paths
 from app.security.validators import ValidationError, resolve_safe_path
+from app.pipeline.text_filters import CREDIT_SKIP_REASON, is_credit_or_metadata_line
 from app.services.prosody_service import parse_segment_prosody, prosody_cache_signature
 from app.services.settings_service import get_app_config
 
@@ -34,7 +35,7 @@ DEFAULT_MIX_SETTINGS: Dict[str, Any] = {
     "bg_volume": 1.0,
     "sfx_volume": 1.0,
     "ducking_enabled": True,
-    "ducking_db": -6.0,
+    "ducking_db": -9.0,
     "ducking_attack_ms": 80,
     "ducking_release_ms": 220,
     "limiter_enabled": True,
@@ -354,6 +355,10 @@ def sync_subtitles_to_dubbing(db: Session, dp: DubbingProject) -> List[DubbingSe
             prev_spoken_norm = cur_norm
             prev_spoken_end_ms = max(prev_spoken_end_ms, end_ms)
 
+        is_credit = seg.review_status == "skipped_credit" or is_credit_or_metadata_line(seg.original_text, text)
+        is_auto_skip = (not text.strip()) or is_consecutive_dup or is_credit
+        skip_note = CREDIT_SKIP_REASON if is_credit else None
+
         seg_prosody = (
             parse_segment_prosody(ds.prosody_json, text)
             if (ds is not None and expressive_on and ds.prosody_json)
@@ -400,7 +405,8 @@ def sync_subtitles_to_dubbing(db: Session, dp: DubbingProject) -> List[DubbingSe
                 audio_asset_path=str(cached_wav) if has_cache else None,
                 playback_rate=eff_rate,
                 volume=eff_vol,
-                generation_status="SKIPPED" if (not text.strip() or is_consecutive_dup) else ("CACHED" if has_cache else "PENDING"),
+                generation_status="SKIPPED" if is_auto_skip else ("CACHED" if has_cache else "PENDING"),
+                sync_warning=skip_note,
             )
             db.add(ds)
         else:
@@ -446,8 +452,9 @@ def sync_subtitles_to_dubbing(db: Session, dp: DubbingProject) -> List[DubbingSe
             ds.style = eff_style
             ds.cache_key = ck
 
-            if not text.strip() or is_consecutive_dup:
+            if is_auto_skip:
                 ds.generation_status = "SKIPPED"
+                ds.sync_warning = skip_note or ds.sync_warning
                 ds.error_message = None
             elif content_changed:
                 if cached_wav.is_file():

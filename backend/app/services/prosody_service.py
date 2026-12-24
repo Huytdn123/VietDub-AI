@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from app.config import get_ffmpeg_path
+from app.pipeline.text_filters import CREDIT_SKIP_REASON, is_credit_or_metadata_line
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,7 @@ EMOTION_PRESETS: Dict[str, Dict[str, Any]] = {
         "pitch_bias": 0.0,
         "rate_bias": 1.0,
         "energy_bias": 1.0,
+        "emotion_db": 0.0,
         "style": "neutral",
     },
     "cheerful": {
@@ -34,9 +36,10 @@ EMOTION_PRESETS: Dict[str, Dict[str, Any]] = {
         "temperature": 0.88,
         "top_k": 32,
         "top_p": 0.96,
-        "pitch_bias": 0.45,
-        "rate_bias": 1.04,
-        "energy_bias": 1.05,
+        "pitch_bias": 0.65,
+        "rate_bias": 1.02,
+        "energy_bias": 1.12,
+        "emotion_db": 1.2,
         "style": "neutral",
     },
     "surprised": {
@@ -44,29 +47,32 @@ EMOTION_PRESETS: Dict[str, Dict[str, Any]] = {
         "temperature": 0.92,
         "top_k": 34,
         "top_p": 0.96,
-        "pitch_bias": 0.55,
-        "rate_bias": 1.05,
-        "energy_bias": 1.07,
+        "pitch_bias": 0.85,
+        "rate_bias": 1.03,
+        "energy_bias": 1.20,
+        "emotion_db": 1.8,
         "style": "neutral",
     },
     "tense": {
         "label_vi": "Gấp gáp / Căng thẳng",
-        "temperature": 0.86,
+        "temperature": 0.88,
         "top_k": 30,
         "top_p": 0.95,
-        "pitch_bias": 0.25,
-        "rate_bias": 1.07,
-        "energy_bias": 1.08,
+        "pitch_bias": 0.40,
+        "rate_bias": 1.04,
+        "energy_bias": 1.16,
+        "emotion_db": 1.5,
         "style": "neutral",
     },
     "angry": {
         "label_vi": "Mạnh mẽ / Giận dữ",
-        "temperature": 0.90,
-        "top_k": 32,
-        "top_p": 0.95,
-        "pitch_bias": 0.15,
-        "rate_bias": 1.05,
-        "energy_bias": 1.12,
+        "temperature": 0.92,
+        "top_k": 34,
+        "top_p": 0.96,
+        "pitch_bias": 0.55,
+        "rate_bias": 1.03,
+        "energy_bias": 1.30,
+        "emotion_db": 2.5,
         "style": "neutral",
     },
     "sad": {
@@ -74,9 +80,10 @@ EMOTION_PRESETS: Dict[str, Dict[str, Any]] = {
         "temperature": 0.64,
         "top_k": 20,
         "top_p": 0.90,
-        "pitch_bias": -0.45,
-        "rate_bias": 0.93,
-        "energy_bias": 0.92,
+        "pitch_bias": -0.75,
+        "rate_bias": 0.94,
+        "energy_bias": 0.86,
+        "emotion_db": -1.5,
         "style": "neutral",
     },
     "whisper": {
@@ -84,9 +91,10 @@ EMOTION_PRESETS: Dict[str, Dict[str, Any]] = {
         "temperature": 0.60,
         "top_k": 18,
         "top_p": 0.89,
-        "pitch_bias": -0.25,
+        "pitch_bias": -0.40,
         "rate_bias": 0.94,
-        "energy_bias": 0.86,
+        "energy_bias": 0.68,
+        "emotion_db": -3.5,
         "style": "neutral",
     },
     "calm": {
@@ -94,15 +102,66 @@ EMOTION_PRESETS: Dict[str, Dict[str, Any]] = {
         "temperature": 0.68,
         "top_k": 22,
         "top_p": 0.91,
-        "pitch_bias": -0.15,
+        "pitch_bias": -0.25,
         "rate_bias": 0.96,
-        "energy_bias": 0.96,
+        "energy_bias": 0.90,
+        "emotion_db": -1.0,
         "style": "neutral",
     },
 }
 
 _PAUSE_CUE_RE = re.compile(r"\s+(nhưng|nhưng mà|vì vậy|cho nên|tuy nhiên|thực ra|bởi vì)\s+", re.IGNORECASE)
 _INLINE_TAG_RE = re.compile(r"\[(cười|chuckle|thở dài|sigh|hắng giọng|clear[_ ]throat)\]", re.IGNORECASE)
+_PAREN_NOTE_RE = re.compile(r"\s*\([^)]{1,80}\)")
+_BRACKET_NOTE_RE = re.compile(r"\s*\[(?!cười|chuckle|thở dài|sigh|hắng giọng|clear[_ ]throat)[^\]]{1,80}\]")
+
+
+def clean_text_for_tts(text: str) -> str:
+    """Strip parenthetical/editorial annotations and clean punctuation for natural TTS reading.
+
+    Never mutates the approved subtitle text stored in DB.
+    """
+    t = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not t:
+        return ""
+    # Replace line breaks between complete sentences cleanly without inserting stray commas
+    lines = [ln.strip() for ln in t.split("\n") if ln.strip()]
+    joined_parts: List[str] = []
+    for idx, ln in enumerate(lines):
+        if idx > 0 and joined_parts:
+            prev = joined_parts[-1]
+            if prev[-1] not in ".!?,;:…":
+                joined_parts.append(prev + ". " + ln)
+                joined_parts.pop(-2)
+                continue
+        joined_parts.append(ln)
+    t = " ".join(joined_parts)
+    # Remove parenthetical stage/translator notes while keeping whitelisted VieNeu cues
+    stripped = _PAREN_NOTE_RE.sub(" ", t)
+    stripped = _BRACKET_NOTE_RE.sub(" ", stripped)
+    t = stripped.strip() if stripped.strip() else re.sub(r"[()]", " ", t)
+    # Collapse awkward repeated punctuation or trailing commas
+    t = re.sub(r"\.{4,}", "...", t)
+    t = re.sub(r"!{2,}", "!", t)
+    t = re.sub(r"\?{2,}", "?", t)
+    t = re.sub(r",\s*,+", ", ", t)
+    t = re.sub(r"\s+([,.!?;:])", r"\1", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    t = re.sub(r"[,;:]+\s*$", "", t).strip()
+    return t
+
+
+def get_emotion_db_offset(prosody: Optional[Dict[str, Any]]) -> float:
+    """Return calibrated dB offset for an emotion preset (clamped safely to [-4.0, +3.0] dB)."""
+    if not prosody:
+        return 0.0
+    if prosody.get("emotion_db") is not None:
+        try:
+            return round(max(-4.0, min(3.0, float(prosody["emotion_db"]))), 2)
+        except Exception:
+            pass
+    emo = str(prosody.get("emotion") or "neutral").strip().lower()
+    return float(EMOTION_PRESETS.get(emo, EMOTION_PRESETS["neutral"]).get("emotion_db", 0.0))
 
 
 def neutral_prosody_dict(translated_text: str) -> Dict[str, Any]:
@@ -139,9 +198,13 @@ def parse_segment_prosody(raw_json: Optional[str], fallback_text: str = "") -> D
             base["temperature"] = round(max(0.50, min(0.98, float(parsed.get("temperature", EMOTION_PRESETS[emo]["temperature"])))), 3)
             base["top_k"] = max(14, min(48, int(parsed.get("top_k", EMOTION_PRESETS[emo]["top_k"]))))
             base["top_p"] = round(max(0.84, min(0.98, float(parsed.get("top_p", EMOTION_PRESETS[emo]["top_p"])))), 3)
-            base["pitch_semitones"] = round(max(-1.2, min(1.2, float(parsed.get("pitch_semitones", 0.0)))), 3)
-            base["delivery_rate"] = round(max(0.88, min(1.14, float(parsed.get("delivery_rate", 1.0)))), 3)
-            base["energy_gain"] = round(max(0.82, min(1.20, float(parsed.get("energy_gain", 1.0)))), 3)
+            base["pitch_semitones"] = round(max(-1.3, min(1.3, float(parsed.get("pitch_semitones", 0.0)))), 3)
+            base["delivery_rate"] = round(max(0.92, min(1.06, float(parsed.get("delivery_rate", 1.0)))), 3)
+            base["energy_gain"] = round(max(0.65, min(1.38, float(parsed.get("energy_gain", 1.0)))), 3)
+            base["emotion_db"] = round(
+                max(-4.0, min(3.0, float(parsed.get("emotion_db", EMOTION_PRESETS[emo].get("emotion_db", 0.0))))),
+                2,
+            )
             base["style"] = str(parsed.get("style") or EMOTION_PRESETS[emo]["style"])
             base["source"] = str(parsed.get("source") or "acoustic")
             base["custom_spoken"] = bool(parsed.get("custom_spoken", False))
@@ -168,12 +231,12 @@ def format_spoken_phrasing(translated_text: str, emotion: str = "neutral") -> st
     """
     Add natural breath pauses for TTS cadence without altering subtitle words or stored subtitle text.
     """
-    text = re.sub(r"\s+", " ", (translated_text or "").strip())
+    text = clean_text_for_tts(translated_text)
     if not text:
         return ""
     if any(ch in text for ch in (",", ";", "—", "...")):
         spoken = text
-    elif len(text.split()) >= 9:
+    elif len(text.split()) >= 10:
         spoken = _PAUSE_CUE_RE.sub(r", \1 ", text, count=1)
     else:
         spoken = text
@@ -188,8 +251,8 @@ def sanitize_spoken_text(original_translated: str, candidate_spoken: str, emotio
     Reject hallucinated paraphrases from LLM output: keep only natural punctuation / inline breath cues
     whose core word sequence faithfully matches original_translated.
     """
-    orig_clean = re.sub(r"\s+", " ", (original_translated or "").strip())
-    cand_clean = re.sub(r"\s+", " ", (candidate_spoken or "").strip())
+    orig_clean = clean_text_for_tts(original_translated)
+    cand_clean = clean_text_for_tts(candidate_spoken)
     if not cand_clean:
         return format_spoken_phrasing(orig_clean, emotion)
 
@@ -346,14 +409,14 @@ def analyze_segments_acoustic(
             emo = "calm"
 
         preset = EMOTION_PRESETS[emo]
-        pitch_semi = (preset["pitch_bias"] * 0.55) + max(-0.65, min(0.75, semi_diff * 0.28))
-        pitch_semi = round(max(-0.9, min(1.0, pitch_semi)), 3)
+        pitch_semi = (preset["pitch_bias"] * 0.65) + max(-0.70, min(0.85, semi_diff * 0.30))
+        pitch_semi = round(max(-1.2, min(1.3, pitch_semi)), 3)
 
-        pace_adj = 1.0 + max(-0.06, min(0.06, (activity - 0.65) * 0.22))
-        deliv_rate = round(max(0.90, min(1.10, preset["rate_bias"] * pace_adj)), 3)
+        pace_adj = 1.0 + max(-0.04, min(0.04, (activity - 0.65) * 0.14))
+        deliv_rate = round(max(0.92, min(1.06, preset["rate_bias"] * pace_adj)), 3)
 
-        gain = preset["energy_bias"] * max(0.88, min(1.12, rel_rms ** 0.22))
-        gain = round(max(0.84, min(1.16, gain)), 3)
+        gain = preset["energy_bias"] * max(0.90, min(1.10, rel_rms ** 0.20))
+        gain = round(max(0.66, min(1.35, gain)), 3)
 
         results[sid] = {
             "emotion": emo,
@@ -365,6 +428,7 @@ def analyze_segments_acoustic(
             "pitch_semitones": pitch_semi,
             "delivery_rate": deliv_rate,
             "energy_gain": gain,
+            "emotion_db": float(preset.get("emotion_db", 0.0)),
             "style": preset["style"],
             "source": "acoustic",
             "custom_spoken": False,
@@ -504,9 +568,10 @@ def _enrich_with_gemini_prosody(
                         "temperature": preset["temperature"],
                         "top_k": preset["top_k"],
                         "top_p": preset["top_p"],
-                        "pitch_semitones": round(max(-0.9, min(1.0, float(item.pitch_semitones))), 3),
-                        "delivery_rate": round(max(0.90, min(1.12, float(item.delivery_rate))), 3),
-                        "energy_gain": round(max(0.85, min(1.16, float(item.energy_gain))), 3),
+                        "pitch_semitones": round(max(-1.2, min(1.3, float(item.pitch_semitones))), 3),
+                        "delivery_rate": round(max(0.92, min(1.06, float(item.delivery_rate))), 3),
+                        "energy_gain": round(max(0.68, min(1.35, float(item.energy_gain))), 3),
+                        "emotion_db": float(preset.get("emotion_db", 0.0)),
                         "style": preset["style"],
                         "source": "gemini+acoustic",
                     }

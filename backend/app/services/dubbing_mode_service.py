@@ -32,6 +32,7 @@ from app.models import (
     DubbingSpeaker,
     Project,
 )
+from app.pipeline.text_filters import CREDIT_SKIP_REASON, is_credit_or_metadata_line
 from app.providers.tts.voice_registry import resolve_project_dubbing_paths
 from app.security.validators import resolve_safe_path
 
@@ -304,8 +305,9 @@ def _ensure_mode_segment_states_locked(
         )
 
         st = existing_states.get(seg.subtitle_segment_id)
+        is_credit_seg = seg.review_status == "skipped_credit" or is_credit_or_metadata_line(seg.source_text, text)
         if st is None:
-            init_status = "SKIPPED" if (not text.strip() or (norm == "single_voice" and seg.generation_status == "SKIPPED")) else ("CACHED" if has_exact_cache else "PENDING")
+            init_status = "SKIPPED" if (not text.strip() or is_credit_seg or (norm == "single_voice" and seg.generation_status == "SKIPPED")) else ("CACHED" if has_exact_cache else "PENDING")
             import uuid as _uuid
             stmt_ins = (
                 sqlite_insert(DubbingSegmentState)
@@ -379,9 +381,11 @@ def _ensure_mode_segment_states_locked(
                         st.generation_status = "PENDING"
                         st.error_message = None
                 dirty = True
-            elif not text.strip():
+            elif not text.strip() or is_credit_seg:
                 if st.generation_status != "SKIPPED":
                     st.generation_status = "SKIPPED"
+                    if is_credit_seg:
+                        st.sync_warning = CREDIT_SKIP_REASON
                     st.error_message = None
                     dirty = True
             elif st.generation_status == "PENDING" and has_exact_cache:

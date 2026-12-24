@@ -192,10 +192,15 @@ def sync_segment_audio(
     raw_info = measure_audio_info(raw_wav)
     raw_dur_ms = int(raw_info["duration_ms"])
     slot_ms = max(120, int(end_ms) - int(start_ms))
+    # Borrow up to 450 ms of silent trailing gap before rushing speech with time-stretching
+    slack_ms = 0
+    if next_start_ms is not None and int(next_start_ms) > int(end_ms) + 80:
+        slack_ms = min(450, int(next_start_ms) - int(end_ms) - 80)
+    effective_slot_ms = slot_ms + slack_ms
 
-    rate = max(0.75, min(1.5, float(requested_rate or 1.0)))
-    if not rate_locked and raw_dur_ms > slot_ms:
-        needed = raw_dur_ms / float(slot_ms)
+    rate = max(0.75, min(float(max_auto_speed), float(requested_rate or 1.0)))
+    if not rate_locked and raw_dur_ms > effective_slot_ms:
+        needed = raw_dur_ms / float(effective_slot_ms)
         if needed > rate:
             rate = min(float(max_auto_speed), needed)
 
@@ -242,8 +247,8 @@ def sync_segment_audio(
     eff_end = eff_start + synced_dur_ms
 
     warning: Optional[str] = None
-    if synced_dur_ms > slot_ms + 120:
-        overflow_ms = synced_dur_ms - slot_ms
+    if synced_dur_ms > effective_slot_ms + 120:
+        overflow_ms = synced_dur_ms - effective_slot_ms
         warning = (
             f"OVERFLOW: Audio dài hơn phụ đề {overflow_ms} ms "
             f"(đã tự điều chỉnh tối đa {rate:.2f}x mà không cắt mất cuối câu)."
@@ -396,8 +401,11 @@ def _build_dialogue_track_numpy(
         if n_f <= 0:
             continue
         user_vol = max(0.0, min(3.0, float(item.get("volume", 1.0))))
-        norm_gain = _compute_active_rms_gain(p) if user_vol > 0.0 else 1.0
-        vol = max(0.0, min(3.0, user_vol * norm_gain))
+        emo_db = max(-4.0, min(3.0, float(item.get("emotion_db", 0.0))))
+        emo_gain = 10.0 ** (emo_db / 20.0)
+        # Normalize base loudness evenly to -19.5 dBFS, then apply controlled emotion dynamics
+        norm_gain = _compute_active_rms_gain(p, peak_ceiling=0.95 / max(1.0, emo_gain)) if user_vol > 0.0 else 1.0
+        vol = max(0.0, min(3.0, user_vol * norm_gain * emo_gain))
         segments_meta.append((p, start_f, start_f + n_f, int(hdr["channels"]), vol))
 
     total_frames = max(target_sr // 2, int(round(max(500, total_duration_ms) * (target_sr / 1000.0))))
