@@ -296,7 +296,7 @@ class SubtitleSegmentUpdate(BaseModel):
     original_text: Optional[str] = Field(default=None, max_length=4000)
     translated_text: Optional[str] = Field(default=None, max_length=4000)
     speaker_id: Optional[str] = Field(default=None, max_length=64)
-    review_status: Optional[Literal["pending", "ok", "warning", "edited", "accepted", "skipped_ad"]] = None
+    review_status: Optional[Literal["pending", "ok", "warning", "edited", "accepted", "skipped_ad", "skipped_credit"]] = None
     review_note: Optional[str] = Field(default=None, max_length=1000)
     region_id: Optional[str] = Field(default=None, max_length=48)
     bbox: Optional[Dict[str, float]] = None

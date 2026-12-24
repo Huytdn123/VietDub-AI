@@ -47,6 +47,7 @@ from app.pipeline.context_manager import build_translation_context
 from app.pipeline.events import job_event_bus
 from app.pipeline.merger import MergedSegment, merge_chunk_transcripts
 from app.pipeline.smart_fix import SubtitleLimits, extend_segment_timings_for_cps
+from app.pipeline.text_filters import CREDIT_SKIP_REASON, is_credit_or_metadata_line
 from app.pipeline.validator import validate_segments
 from app.providers.gemini_provider import normalize_issue_type
 from app.services.review_service import (
@@ -2543,6 +2544,35 @@ class JobManager:
         else:
             translatable_dicts = seg_dicts
 
+        # Auto-skip end-credit / cast / crew cards consistently before calling translation API
+        skipped_credit_ids: List[str] = []
+        filtered_translatable: List[Dict[str, Any]] = []
+        for s in translatable_dicts:
+            if s.get("review_status") == "edited":
+                filtered_translatable.append(s)
+                continue
+            if s.get("review_status") == "skipped_credit" or is_credit_or_metadata_line(
+                s.get("original_text"), s.get("translated_text")
+            ):
+                skipped_credit_ids.append(s["id"])
+                continue
+            filtered_translatable.append(s)
+        if skipped_credit_ids:
+            with session_scope() as db:
+                for sid in skipped_credit_ids:
+                    seg_row = db.get(SubtitleSegment, sid)
+                    if seg_row and seg_row.review_status != "edited":
+                        seg_row.review_status = "skipped_credit"
+                        seg_row.review_note = CREDIT_SKIP_REASON
+            add_processing_log(
+                "TRANSLATING",
+                f"Đã tự động bỏ qua {len(skipped_credit_ids)} dòng credit cuối phim khỏi bước dịch phụ đề.",
+                "INFO",
+                project_id,
+                job_id,
+            )
+        translatable_dicts = filtered_translatable
+
         total = len(translatable_dicts)
         if total == 0:
             add_processing_log(
@@ -2716,7 +2746,7 @@ class JobManager:
             app_cfg = get_app_config(db)
             limits = SubtitleLimits.from_app_config(app_cfg)
             extended_cnt = extend_segment_timings_for_cps(
-                list(tr_segs),
+                [s for s in tr_segs if s.review_status != "skipped_credit"],
                 limits,
                 media_duration_seconds=media_dur,
             )
@@ -2925,6 +2955,9 @@ class JobManager:
             for seg in segments:
                 issues = issues_map.get(seg.id, [])
                 seg.validation_issues_json = json.dumps(issues, ensure_ascii=False)
+                if seg.review_status in {"skipped_credit", "skipped_ad"}:
+                    seg.validation_issues_json = json.dumps(issues, ensure_ascii=False)
+                    continue
                 if issues and seg.review_status in {"pending", "ok"}:
                     seg.review_status = "warning"
                 if issues:

@@ -4,6 +4,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 from app.pipeline.smart_fix import SubtitleLimits, measure_text_metrics
+from app.pipeline.text_filters import is_credit_or_metadata_line
 
 _SENTENCE_SPLIT_RE = re.compile(r"[.!?。！？]+")
 
@@ -46,6 +47,13 @@ def validate_segments(
 
         if prev is not None and start < float(prev.end_seconds) - 0.02:
             issues.append("Timestamp chồng lấn với câu trước")
+
+        # Skip content/readability warnings on auto-detected end-credits (unless timestamp is invalid)
+        is_credit = getattr(seg, "review_status", None) == "skipped_credit" or is_credit_or_metadata_line(orig, trans)
+        if is_credit:
+            issues_by_id[seg_id] = issues
+            prev = seg
+            continue
 
         # Content & translation checks
         if orig and not trans:
