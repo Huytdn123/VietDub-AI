@@ -138,11 +138,18 @@ def _estimate_frame_f0_autocorr(frame: np.ndarray, sr: int = 16000) -> Optional[
     if max_lag <= min_lag + 2:
         return None
     region = ac[min_lag:max_lag]
-    idx = int(np.argmax(region))
-    peak = float(region[idx])
-    if peak < 0.42:
+    max_pk = float(np.max(region))
+    if max_pk < 0.42:
         return None
-    lag = min_lag + idx
+    # Octave-safe peak selection: prefer longest lag (lowest F0) local peak >= 0.85 * max_pk
+    # to avoid locking onto the 2nd harmonic (2x F0) on loud/emphatic male speech.
+    thr = max(0.42, 0.85 * max_pk)
+    chosen_idx = int(np.argmax(region))
+    for k in range(len(region) - 2, 0, -1):
+        if region[k] >= thr and region[k] >= region[k - 1] and region[k] >= region[k + 1]:
+            chosen_idx = k
+            break
+    lag = min_lag + chosen_idx
     return float(sr / lag)
 
 
@@ -158,8 +165,10 @@ def _extract_utterance_features(wave: np.ndarray, sr: int = 16000) -> Optional[D
     f0_vals: List[float] = []
     centroids: List[float] = []
     rolloffs: List[float] = []
+    low_ratios: List[float] = []
     frame_rms: List[float] = []
     freqs = np.fft.rfftfreq(frame_len, d=1.0 / sr)
+    low_mask = freqs < 450.0
     win = np.hanning(frame_len).astype(np.float32)
 
     for start in range(0, len(wave) - frame_len + 1, hop):
@@ -180,6 +189,10 @@ def _extract_utterance_features(wave: np.ndarray, sr: int = 16000) -> Optional[D
             idx85 = int(np.searchsorted(cumsum, 0.85 * mag_sum))
             idx85 = min(idx85, len(freqs) - 1)
             rolloffs.append(float(freqs[idx85]))
+            e_pow = mag * mag
+            e_tot = float(np.sum(e_pow))
+            if e_tot > 1e-9:
+                low_ratios.append(float(np.sum(e_pow[low_mask]) / e_tot))
 
     if not frame_rms:
         return None
@@ -188,6 +201,7 @@ def _extract_utterance_features(wave: np.ndarray, sr: int = 16000) -> Optional[D
         "rms_std": float(np.std(frame_rms)),
         "centroid_hz": float(np.median(centroids)) if centroids else 0.0,
         "rolloff_hz": float(np.median(rolloffs)) if rolloffs else 0.0,
+        "low_band_ratio": float(np.median(low_ratios)) if low_ratios else 0.0,
         "f0_count": float(len(f0_vals)),
     }
     if len(f0_vals) >= 4:
@@ -240,10 +254,12 @@ def build_speaker_acoustic_profile(
     selected = clean_turns[:12]
 
     f0_medians: List[float] = []
+    f0_rms_pairs: List[Tuple[float, float, float]] = []  # (f0_med, rms_mean, low_band_ratio)
     f0_lows: List[float] = []
     f0_highs: List[float] = []
     centroids: List[float] = []
     rolloffs: List[float] = []
+    low_ratios: List[float] = []
     rms_list: List[float] = []
     rms_stds: List[float] = []
     total_used_sec = 0.0
@@ -266,8 +282,11 @@ def build_speaker_acoustic_profile(
                 centroids.append(feat["centroid_hz"])
             if feat["rolloff_hz"] > 0:
                 rolloffs.append(feat["rolloff_hz"])
+            if feat.get("low_band_ratio", 0.0) > 0:
+                low_ratios.append(feat["low_band_ratio"])
             if "f0_median" in feat:
                 f0_medians.append(feat["f0_median"])
+                f0_rms_pairs.append((feat["f0_median"], feat["rms_mean"], feat.get("low_band_ratio", 0.0)))
                 f0_lows.append(feat["f0_p10"])
                 f0_highs.append(feat["f0_p90"])
 
@@ -279,10 +298,18 @@ def build_speaker_acoustic_profile(
             cps_samples.append(clean_len / dur_s)
     speech_rate_cps = round(float(np.median(cps_samples)), 2) if cps_samples else None
 
+    # Prefer calmer non-shouting utterances when estimating fundamental pitch for gender cues
+    if len(f0_rms_pairs) >= 3:
+        med_rms_p = float(np.median([r for _, r, _ in f0_rms_pairs]))
+        calm_f0s = [f for f, r, _ in f0_rms_pairs if r <= max(0.055, med_rms_p * 1.45)]
+        if len(calm_f0s) >= 2:
+            f0_medians = calm_f0s
+
     f0_clean = _iqr_filter(f0_medians)
     cent_clean = _iqr_filter(centroids)
     roll_clean = _iqr_filter(rolloffs)
     rms_clean = _iqr_filter(rms_list)
+    low_clean = _iqr_filter(low_ratios)
 
     f0_med: Optional[float] = round(float(np.median(f0_clean)), 1) if f0_clean else (round(float(fallback_f0_hz), 1) if fallback_f0_hz else None)
     if len(f0_clean) >= 2:
@@ -296,14 +323,29 @@ def build_speaker_acoustic_profile(
 
     cent_hz = round(float(np.median(cent_clean)), 1) if cent_clean else None
     roll_hz = round(float(np.median(roll_clean)), 1) if roll_clean else None
+    low_band_ratio = round(float(np.median(low_clean)), 3) if low_clean else None
     rms_mean = round(float(np.median(rms_clean)), 4) if rms_clean else None
     rms_std = round(float(np.median(rms_stds)), 4) if rms_stds else None
+
+    # Detect screaming / distant harmonic-dominated speech where F0 jumps up by an octave
+    is_shout_dominated = bool(
+        rms_mean is not None
+        and low_band_ratio is not None
+        and rms_mean >= 0.12
+        and low_band_ratio < 0.08
+        and (f0_med is not None and f0_med >= 185.0)
+    )
 
     # Pitch band & soft vocal gender cue (NEVER age!)
     pitch_band = "unknown"
     gender_cue = "unknown"
     gender_cue_conf = 0.0
-    if f0_med is not None:
+    if is_shout_dominated:
+        pitch_band = "high"
+        # Do not confidently label loud harmonic-only shouts as female (shouting males frequently jump > 220 Hz)
+        gender_cue = "unknown"
+        gender_cue_conf = 0.18
+    elif f0_med is not None:
         if f0_med < 145.0:
             pitch_band = "low"
             gender_cue = "male"
@@ -329,6 +371,8 @@ def build_speaker_acoustic_profile(
             pitch_band = "high"
             gender_cue = "female"
             gender_cue_conf = 0.78 if f0_med > 205.0 else 0.62
+            if low_band_ratio is not None and low_band_ratio < 0.06:
+                gender_cue_conf = round(gender_cue_conf * 0.65, 2)
 
     # Tone hints derived purely from acoustic spectrum
     tone_hints: List[str] = []
@@ -352,6 +396,8 @@ def build_speaker_acoustic_profile(
         "f0_range_hz": f0_range,
         "spectral_centroid_hz": cent_hz,
         "spectral_rolloff_hz": roll_hz,
+        "low_band_ratio": low_band_ratio,
+        "shout_dominated": is_shout_dominated,
         "rms_mean": rms_mean,
         "rms_std": rms_std,
         "speech_rate_cps": speech_rate_cps,
