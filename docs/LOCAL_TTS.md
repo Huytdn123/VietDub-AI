@@ -13,8 +13,22 @@ VietDub-AI đã chuyển toàn bộ quy trình lồng tiếng (TTS / Dubbing) sa
 
 | Engine | Precision | License | Model Cache | Load Time (warm) | RAM Peak | Mean RTF | Presets | Local WAV Cloning |
 |---|---|---|---:|---:|---:|---:|---:|---|
-| **VieNeu-TTS v3 Turbo** | `int8` | Apache-2.0 | ~1.3 GB | `7.96s` | `1331.8 MB` | **`1.003x`** | 25+ | **Có (CPU local)** |
-| **VieNeu-TTS v3 Turbo** | `fp32` | Apache-2.0 | ~1.3 GB | `8.90s` | `1911.5 MB` | `1.176x` | 25+ | **Có (CPU local)** |
+| **VieNeu-TTS v3 Turbo** | `int8` *(mặc định)* | Apache-2.0 | **~682 MB** | `7.96s` | `1331.8 MB` | **`1.003x`** | 25+ | **Có (CPU local)** |
+| **VieNeu-TTS v3 Turbo** | `fp32` *(tùy chọn)* | Apache-2.0 | ~1.1 GB | `8.90s` | `1911.5 MB` | `1.176x` | 25+ | **Có (CPU local)** |
+
+*(Mặc định chỉ cần giữ `onnx_int8` + `MOSS-Audio-Tokenizer-Nano-ONNX`; bản `onnx_update` FP32 và `.safetensors` PyTorch không cần thiết khi chạy `int8`.)*
+
+### Speaker Diarization Dual-Model v1.1 (`sherpa-onnx`, CPU, nạp tuần tự)
+
+| Model | Dung lượng | License | Vai trò |
+|---|---:|---|---|
+| `pyannote_seg_3_0_int8.onnx` | `1.47 MB` | MIT | Phân đoạn lời nói & chồng lấn |
+| `3dspeaker_campplus_zh_en_16k.onnx` | `26.97 MB` | Apache-2.0 | Embedding chính (192-dim) |
+| `wespeaker_zh_cnceleb_resnet34_LM.onnx` | `25.30 MB` | Apache-2.0 | Embedding kiểm tra chéo (256-dim, tùy chọn — tự fallback về CAM++ nếu thiếu) |
+
+- **Peak RAM thực tế** trên video `10m31s` (`i7-1360P`, CPU-only): **`~397 MB`** (RSS sau khi giải phóng model còn `~80 MB`), thời gian nạp WeSpeaker `~0.15s`.
+- **Intra-Turn Change Detector:** quét cửa sổ trượt trên turn `>= 1.6s`, chỉ tách khi cả `CAM++` và `WeSpeaker` đồng thuận độc lập.
+- **Conservative Dual-Model Auditor:** chỉ xét anchor `>= 0.9s` không chồng lấn; ưu tiên **tái gán** outlier sang cụm đúng có margin `>= +0.15` trên cả 2 model (kèm kiểm tra ổn định Leave-One-Out) trước khi tạo cụm mới.
 
 **Lý do chọn mặc định:** **VieNeu-TTS v3 Turbo (`int8`)** cho RTF ~1x real-time, RAM ~1.33 GB, hỗ trợ giọng Bắc/Trung/Nam, đọc song ngữ Anh-Việt và hỗ trợ **clone giọng trực tiếp từ WAV/MP3 ngay trên máy không cần Internet**.
 
@@ -39,9 +53,10 @@ VietDub-AI đã chuyển toàn bộ quy trình lồng tiếng (TTS / Dubbing) sa
 
 ## 4. Cache, Đồng bộ Audio, Trộn & Xuất MP4
 
-- **Cache:** Khóa cache tính từ SHA-256 của `(nội dung text, provider, model, voice, ngôn ngữ, style, tốc độ, đặc trưng clone)` — **không** phụ thuộc timestamp/vị trí/âm lượng. Kéo lệch thời gian hoặc chỉnh gain không làm mất cache. Xóa cache an toàn trực tiếp trên UI (`DELETE /api/projects/{project_id}/dubbing/cache`).
-- **Đồng bộ thời lượng:** Đo chính xác audio bằng FFprobe. Nếu audio dài hơn slot phụ đề, hệ thống dùng FFmpeg `rubberband`/`atempo` giới hạn tối đa **1.25x** (cấu hình được đến 1.5x) và **không cắt mất từ cuối** — câu nào vẫn dài hơn slot sẽ gắn cờ `OVERFLOW`.
-- **Trộn & Xuất:** Giữ nhạc nền/SFX bằng FFmpeg `sidechaincompress` (Dialogue Ducking) hoặc track âm thanh gốc riêng nếu video có nhiều track audio, bảo vệ méo tiếng bằng `alimiter`. Xuất **MP4** dùng `-c:v copy` (không encode lại video gốc) hoặc xuất **WAV / M4A / MP3**.
+- **Cache & lọc văn bản:** Khóa cache tính từ SHA-256 của `(nội dung text, provider, model, voice, ngôn ngữ, style, tốc độ, đặc trưng clone, chữ ký prosody)` — **không** phụ thuộc timestamp/vị trí/âm lượng. Dòng credit cuối phim (`VI/ZH/EN`) được đánh dấu `SKIPPED`/`skipped_credit` đồng bộ từ bước dịch đến lồng tiếng; chú thích trong ngoặc `(...)` được lọc khỏi `spoken_text` trước khi đọc (không sửa phụ đề gốc).
+- **Đồng bộ thời lượng:** Đo chính xác audio bằng header WAV/FFprobe; tự mượn tối đa **`450 ms`** khoảng lặng phía sau trước khi nén tốc độ bằng FFmpeg `rubberband`/`atempo` (giới hạn `1.25x`, **không nhân dồn** tốc độ đã auto-adjust ở các lần chạy sau và không cắt mất từ cuối). Câu vẫn dài hơn slot sẽ gắn cờ `OVERFLOW`.
+- **Cân bằng âm lượng & cảm xúc:** Chuẩn hóa active-RMS nền **`-19.5 dBFS`** đồng đều giữa các giọng, sau đó áp động học cảm xúc có kiểm soát (`whisper -3.5 dB`, `sad -1.5 dB`, `calm -1.0 dB`, `neutral 0 dB`, `cheerful +1.2 dB`, `tense +1.5 dB`, `surprised +1.8 dB`, `angry +2.5 dB`).
+- **Trộn & Xuất:** Tách nhạc nền/SFX bằng `UVR-MDX-NET-Inst_HQ_3.onnx` (`63.7 MB`), hòa âm FFmpeg `sidechaincompress` (Dialogue Ducking mặc định **`-9.0 dB`**) và `alimiter`. Xuất **MP4** dùng `-c:v copy` (không encode lại video gốc) hoặc xuất **WAV / M4A / MP3**.
 
 ---
 
@@ -59,6 +74,7 @@ VietDub-AI đã chuyển toàn bộ quy trình lồng tiếng (TTS / Dubbing) sa
 ## 6. Giấy phép thành phần (Licenses)
 
 - **VieNeu-TTS (code & weights `pnnbao-ump/VieNeu-TTS-v3-Turbo`):** Apache License 2.0.
-- **MOSS-Audio-Tokenizer-Nano codec:** Apache License 2.0.
-- **ZeroTTS (code & weights `zeroweight-ai/ZeroTTS`):** MIT License; bộ chuẩn hóa tiếng Việt (`soe-vinorm` lexicon): MIT License.
-- **sea-g2p:** Xem metadata package trong `backend/.venv_tts` (tách biệt theo giấy phép thư viện nguồn mở của tác giả `pnnbao97/sea-g2p`).
+- **MOSS-Audio-Tokenizer-Nano-ONNX codec:** Apache License 2.0.
+- **UVR-MDX-NET-Inst_HQ_3 (stem separation):** Apache License 2.0 / ONNX Runtime CPU.
+- **pyannote-segmentation-3.0 INT8 (`sherpa-onnx`):** MIT License.
+- **3D-Speaker CAM++ (`zh_en`) & WeSpeaker CN-Celeb ResNet34-LM:** Apache License 2.0.
